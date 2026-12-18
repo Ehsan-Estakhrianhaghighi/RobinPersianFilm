@@ -1,0 +1,37 @@
+name: Publish RobinPersianFilm Version10 (verified build 153)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version10.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retrieve exact APK artifact from successful Android build 153
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download 42315394807 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm.apk
+
+      - name: Publish Version10 from original build 153
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version10 RobinPersianFilm.apk \
+            --target 8c18ba2d34131302dd54ae4a2ddab9e06b23ecf0 \
+            --title "RobinPersianFilm Version10 - Working Android build 153" \
+            --notes "This release contains the original, unchanged Android APK artifact from successful build #153 (workflow run 42315394807, source commit 8c18ba2d34131302dd54ae4a2ddab9e06b23ecf0). It is not built from later revisions."
