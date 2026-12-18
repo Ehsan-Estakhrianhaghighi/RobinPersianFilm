@@ -1,0 +1,50 @@
+name: Publish RobinPersianFilm Version9
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version9.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK platform
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Build RobinPersianFilm v1.58 APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Prepare release APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk RobinPersianFilm.apk
+      - name: Create Version9 release with APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view Version9 >/dev/null 2>&1; then
+            echo "Version9 already exists; refusing to overwrite the release."
+            exit 1
+          fi
+          gh release create Version9 RobinPersianFilm.apk \
+            --target "$GITHUB_SHA" \
+            --title "Version9 — RobinPersianFilm v1.58" \
+            --notes "RobinPersianFilm Android v1.58. Includes the TV remote quality-selector navigation fix and a corrected successful Android build. APK built from the associated GitHub commit. This is an Android debug-signed APK; installation over another signing key may require uninstalling the previous app."
+      - name: Verify downloadable release APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view Version9 --json assets --jq '.assets[].name' | grep -Fx 'RobinPersianFilm.apk'
