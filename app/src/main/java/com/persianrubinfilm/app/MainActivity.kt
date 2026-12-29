@@ -307,7 +307,7 @@ private fun extractMovieLandTitles(doc: Document, series: Boolean): List<TitleIt
             ?: a.attr("title").takeIf { it.isNotBlank() }
             ?: a.text().substringBefore("محصول:"))
             .substringBefore("محصول:").trim()
-            .replace(Regex("""\\s+"""), " ")
+            .replace(Regex("""\s+"""), " ")
         if (title.isBlank() || title.length > 110 ||
             title.lowercase() in setOf("movies", "series", "movie", "film", "view details")) continue
         val current = found[page]
