@@ -1,0 +1,47 @@
+name: Diagnose APK installation compatibility (Version10 vs Version11)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/diagnose-apk-install.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK build tools
+        run: sdkmanager "build-tools;35.0.0"
+      - name: Download both actual release APK files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download Version10 -p 'RobinPersianFilm.apk' -D old
+          gh release download Version11 -p 'RobinPersianFilm-Test.apk' -D new
+          mv old/RobinPersianFilm.apk version10.apk
+          mv new/RobinPersianFilm-Test.apk version11.apk
+          ls -lh *.apk
+          file *.apk
+          unzip -tq version10.apk
+          unzip -tq version11.apk
+
+      - name: Verify signing certificates and install requirements
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0"
+          for file in version10.apk version11.apk; do
+            echo "========= $file ========="
+            "$SDK/aapt" dump badging "$file" | grep -E '^(package:|sdkVersion:|targetSdkVersion:|native-code:|launchable-activity:|uses-feature:)' || true
+            "$SDK/apksigner" verify --verbose --print-certs "$file"
+            echo "zip size and signing blocks:"
+            zipinfo -t "$file" | tail -2
+          done
