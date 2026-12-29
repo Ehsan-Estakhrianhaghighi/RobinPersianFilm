@@ -1,0 +1,37 @@
+name: Publish RobinPersianFilm Version11 (MovieLand Test)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version11.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download successful Android build 169 APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download 52633847999 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm-Test.apk
+
+      - name: Publish Version11 with the exact tested artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version11 RobinPersianFilm-Test.apk \
+            --target 48666543fa619505b083dd171243124d342d5198 \
+            --title "RobinPersianFilm Version11 - MovieLand Test" \
+            --notes "Adds MovieLand.af movies and series. This release contains the unchanged APK artifact from successful Android build #169 (commit 48666543fa619505b083dd171243124d342d5198). It installs separately as RobinPersianFilm Test (package com.robinpersianfilm.app.test), so the working Version10 app is preserved."
