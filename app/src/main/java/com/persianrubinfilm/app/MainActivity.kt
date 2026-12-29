@@ -81,6 +81,11 @@ private val panel = Color(0xFF24242D)
 private val accent = Color(0xFFE63B45)
 private const val site = "https://farsiplex.com"
 private const val farsilandSite = "https://farsiland.com"
+private const val movieLandSite = "https://movieland.af"
+private fun isMovieLandPage(url: String?): Boolean = try {
+    val host = URI(url.orEmpty()).host?.lowercase()
+    host == "movieland.af" || host == "www.movieland.af"
+} catch (_: Exception) { false }
 private fun isFarsiLandPage(url: String?): Boolean = try { URI(url.orEmpty()).host?.lowercase()?.let { it == "farsiland.com" || it == "www.farsiland.com" } == true } catch (_: Exception) { false }
 
 // FarsiPlex streams are served from both CDN domains, e.g. pl.farsiland.buzz.
@@ -279,13 +284,80 @@ private suspend fun readFarsiLandCatalog(series: Boolean): List<TitleItem> = wit
     found.values.toList()
 }
 
+/** MovieLand publishes separate movie and series detail URLs.
+ * Parse the published HTML links only. The rest of MovieLand's player UI remains
+ * its own responsibility; it must not pass through the FarsiPlex POST resolver.
+ */
+private fun extractMovieLandTitles(doc: Document, series: Boolean): List<TitleItem> {
+    val prefix = if (series) "/series/" else "/movies/"
+    val found = linkedMapOf<String, TitleItem>()
+    for (a in doc.select("a[href]")) {
+        val raw = a.absUrl("href")
+        if (!isMovieLandPage(raw)) continue
+        val path = try { URI(raw).path.orEmpty() } catch (_: Exception) { continue }
+        if (!path.startsWith(prefix) || path.removeSuffix("/") == prefix.removeSuffix("/")) continue
+        // Exclude category and navigation pages; only individual title slugs.
+        if (path.removeSuffix("/").removePrefix(prefix).contains("/")) continue
+        val page = raw.substringBefore('?').trimEnd('/') + "/"
+        val heading = a.selectFirst("h2,h3,h4,h5")?.text()
+            ?: a.closest("h2,h3,h4,h5")?.text()
+        val poster = imageOf(a, doc)
+        val title = (heading?.takeIf { it.isNotBlank() }
+            ?: a.selectFirst("img[alt]")?.attr("alt")?.takeIf { it.isNotBlank() }
+            ?: a.attr("title").takeIf { it.isNotBlank() }
+            ?: a.text().substringBefore("محصول:"))
+            .substringBefore("محصول:").trim()
+            .replace(Regex("""\\s+"""), " ")
+        if (title.isBlank() || title.length > 110 ||
+            title.lowercase() in setOf("movies", "series", "movie", "film", "view details")) continue
+        val current = found[page]
+        if (current == null || (current.poster == null && poster != null))
+            found[page] = TitleItem(title, page, poster, series, catalogPublishedAt(a), found.size)
+    }
+    return found.values.toList()
+}
+
+private suspend fun readMovieLandCatalog(series: Boolean): List<TitleItem> = withContext(Dispatchers.IO) {
+    val section = if (series) "series" else "movies"
+    val base = "$movieLandSite/$section"
+    // Use published category pages as well as the main catalog to discover more
+    // titles when the site's initial HTML renders only part of its dynamic list.
+    val pages = ArrayDeque<String>()
+    pages.add(base)
+    listOf("drama", "action", "comedy", "animation").forEach { pages.add("$base?genres=$it") }
+    val seenPages = mutableSetOf<String>()
+    val titles = linkedMapOf<String, TitleItem>()
+    while (pages.isNotEmpty() && seenPages.size < 9) {
+        val url = pages.removeFirst()
+        if (!seenPages.add(url)) continue
+        val doc = try {
+            Jsoup.connect(url)
+                .userAgent("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
+                .timeout(12000).followRedirects(true).get()
+        } catch (_: Exception) { continue }
+        extractMovieLandTitles(doc, series).forEach { item ->
+            val current = titles[item.page]
+            if (current == null || (current.poster == null && item.poster != null))
+                titles[item.page] = item
+        }
+        // Follow real pagination only; do not invent numbered API endpoints.
+        for (a in doc.select("a[rel=next][href], .pagination a[href], a[aria-label=Next][href]")) {
+            val next = a.absUrl("href")
+            if (isMovieLandPage(next) && URI(next).path.orEmpty().startsWith("/$section") &&
+                next !in seenPages && next !in pages) pages.add(next)
+        }
+    }
+    titles.values.toList()
+}
+
 private suspend fun readCombinedCatalog(series: Boolean): List<TitleItem> = withContext(Dispatchers.IO) {
     val plex = try { readCatalog(series) } catch (_: Exception) { emptyList() }
     val land = try { readFarsiLandCatalog(series) } catch (_: Exception) { emptyList() }
+    val movieLand = try { readMovieLandCatalog(series) } catch (_: Exception) { emptyList() }
     // Prefer FarsiPlex regardless of the order in which providers were fetched.
     // Keep first-party catalog order as the fallback when publish dates are absent.
     val seenTitles = mutableSetOf<String>()
-    (plex + land).mapIndexed { index, item -> item.copy(catalogRank = index) }
+    (plex + land + movieLand).mapIndexed { index, item -> item.copy(catalogRank = index) }
         .filter { seenTitles.add(titleIdentity(it)) }
         .let(::catalogNewest)
 }
@@ -424,7 +496,7 @@ private fun RobinApp() {
     fun openPlayback(page: String) {
         scope.launch {
             resolvingPlayer = true
-            val destination = if (isFarsiLandPage(page)) page else resolvePublishedPlaybackPage(page)
+            val destination = if (isFarsiLandPage(page) || isMovieLandPage(page)) page else resolvePublishedPlaybackPage(page)
             resolvingPlayer = false
             playerUrl = destination
         }
@@ -1997,7 +2069,11 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                     lastCompletedPage = ""
                     // Switching source/quality often reloads the SAME final page.
                     // Do not put a blocking spinner over that real player.
-                    if (isFinalPlayerPage(pageUrl)) {
+                    if (isMovieLandPage(pageUrl)) {
+                        // MovieLand handles episode, quality and playback controls in-page.
+                        showWebContent = false
+                        playerMessage = "Loading MovieLand…"
+                    } else if (isFinalPlayerPage(pageUrl)) {
                         // Wait for the final document to finish loading before revealing
                         // WebView. A slow TV should never show a transitional page.
                         showWebContent = false
@@ -2014,6 +2090,12 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                     lastCompletedPage = loadedUrl.orEmpty()
                     val isFinal = isFinalPlayerPage(loadedUrl)
                     if (view == null) return
+                    if (isMovieLandPage(loadedUrl)) {
+                        showWebContent = true
+                        manualContinuation = false
+                        playerMessage = "Use MovieLand’s play and episode controls"
+                        return
+                    }
                     view.evaluateJavascript(dismissClosableDisplayAdScript, null)
                     if (isFinal) {
                         // Do NOT delay reaching the final player for cosmetic scripts.
@@ -2067,7 +2149,7 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                     val target = request?.url ?: return false
                     val hostname = target.host?.lowercase() ?: return true
                     // Keep top-level redirects to unrelated advertising websites blocked.
-                    return request.isForMainFrame && hostname != "farsiplex.com" && hostname != "www.farsiplex.com" && hostname != "farsiland.com" && hostname != "www.farsiland.com" && !isFilmSerialPage(target.toString()) && !isFarsiLandPlaybackPage(target.toString()) && hostname != "farsiland.buzz" && hostname != "www.farsiland.buzz"
+                    return request.isForMainFrame && hostname != "farsiplex.com" && hostname != "www.farsiplex.com" && hostname != "farsiland.com" && hostname != "www.farsiland.com" && !isFilmSerialPage(target.toString()) && !isFarsiLandPlaybackPage(target.toString()) && hostname != "farsiland.buzz" && hostname != "www.farsiland.buzz" && hostname != "movieland.af" && hostname != "www.movieland.af"
                 }
             }
             loadUrl(url)
@@ -2078,6 +2160,11 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
     // offerwall (e.g., after a quality change) receives its own single attempt.
     LaunchedEffect(web) {
         while (true) {
+            if (isMovieLandPage(web.url)) {
+                // Do not run FarsiPlex auto-navigation/ad-cleaner scripts on MovieLand.
+                delay(1400)
+                continue
+            }
             val atFinal = isFinalPlayerPage(web.url)
             // Close first-party display ads with an actual Close button; keep
             // required provider-access dialogs intact and interactable.
