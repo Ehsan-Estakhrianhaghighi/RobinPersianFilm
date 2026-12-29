@@ -362,15 +362,59 @@ private suspend fun readCombinedCatalog(series: Boolean): List<TitleItem> = with
         .let(::catalogNewest)
 }
 
+// MovieLand's public episode metadata is separate from the provider's player.
+// Read ordinary episode detail links only; never infer a stream or unlock URL.
+private fun movieLandEpisodeMetadata(doc: Document, seriesUrl: String): List<EpisodeItem> {
+    val found = linkedMapOf<Pair<Int, Int>, EpisodeItem>()
+    val seriesPath = URI(seriesUrl).path.orEmpty().trimEnd('/')
+    val seriesSlug = seriesPath.substringAfterLast('/')
+    fun digits(value: String): String = value.map { ch ->
+        when (ch) {
+            in '۰'..'۹' -> ('0'.code + (ch - '۰')).toChar()
+            in '٠'..'٩' -> ('0'.code + (ch - '٠')).toChar()
+            else -> ch
+        }
+    }.joinToString("")
+    for (a in doc.select("a[href]")) {
+        val url = a.absUrl("href")
+        val uri = try { URI(url) } catch (_: Exception) { continue }
+        if (uri.scheme != "https" || !isMovieLandPage(url) ||
+            url.trimEnd('/') == seriesUrl.trimEnd('/')) continue
+        val path = uri.path.orEmpty().trimEnd('/')
+        // Only actual published episode pages, not media files, player URLs or
+        // the bare episode index. Keep query parameters on the published link.
+        if (!Regex("""(?i)/(?:episodes?/[^/]+|episode[-_]\d+)(?:/|$)""").containsMatchIn(path) ||
+            Regex("""(?i)\.(?:m3u8|mpd|mp4|mkv|webm)$""").containsMatchIn(path) ||
+            Regex("""(?i)/(?:watch|play|stream|download)(?:/|$)""").containsMatchIn(path)) continue
+        val insideEpisodeList = a.closest(".episodes, .episode-list, .season-episodes, [data-season], [itemprop=episode]") != null
+        val sameSeriesPath = path.startsWith("$seriesPath/") ||
+            (seriesSlug.isNotBlank() && path.substringAfterLast('/').startsWith("$seriesSlug-"))
+        if (!insideEpisodeList && !sameSeriesPath) continue
+        val labels = digits("${a.attr("title")} ${a.attr("aria-label")} ${a.text()} $path")
+        val pair = Regex("""(?i)\bs(\d{1,3})[-_ ]*e(\d{1,4})""").find(labels)
+        val season = pair?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""(?i)(?:season|فصل)[ /_-]*(\d+)""").find(labels)?.groupValues?.get(1)?.toIntOrNull()
+            ?: 1
+        val number = pair?.groupValues?.get(2)?.toIntOrNull()
+            ?: Regex("""(?i)(?:episodes?|ep|قسمت)[ /_:#-]*(\d+)""").find(labels)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""(?i)\be(\d+)""").find(labels)?.groupValues?.get(1)?.toIntOrNull()
+            ?: continue
+        if (season < 0 || number <= 0) continue
+        found.putIfAbsent(season to number, EpisodeItem("Episode $number", url, season, number))
+    }
+    return found.values.sortedWith(compareBy(EpisodeItem::season, EpisodeItem::number))
+}
+
 private suspend fun readEpisodes(seriesUrl: String): List<EpisodeItem> = withContext(Dispatchers.IO) {
     val doc = readPage(seriesUrl)
+    if (isMovieLandPage(seriesUrl)) return@withContext movieLandEpisodeMetadata(doc, seriesUrl)
     val found = linkedMapOf<String, EpisodeItem>()
     for (a in doc.select(if (isFarsiLandPage(seriesUrl)) "a[href*=/episodes/]" else "a[href*=/episode/]")) {
         val url = a.absUrl("href").substringBefore('?').trimEnd('/') + "/"
         if (!sameSite(url) || url == "$site/episode/" || url == "$farsilandSite/episodes/") continue
         val context = (a.closest("li, article, .item, .episode, .episod, .seasons-episodes, .season")?.text()
             ?: a.parent()?.text() ?: a.text()).take(300)
-        val nearby = "$context ${a.attr("title")} ${a.text()} ${url.substringAfterLast('/', "")}".lowercase()
+        val nearby = "$context ${a.attr("title")} ${a.text()} ${url.trimEnd('/').substringAfterLast('/')}".lowercase()
         val combined = Regex("(?:season\\s*([0-9]+)|s([0-9]{1,2})\\s*e[0-9]+|([0-9]+)\\s*[-x]\\s*[0-9]+)")
             .find(nearby)
         val season = combined?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull()
@@ -489,6 +533,9 @@ private fun RobinApp() {
     var chosenEpisode by remember { mutableStateOf<EpisodeItem?>(null) }
     var episodeList by remember { mutableStateOf<List<EpisodeItem>>(emptyList()) }
     var chosenSeason by remember { mutableIntStateOf(1) }
+    var loadingEpisodes by remember { mutableStateOf(false) }
+    var episodeLoadError by remember { mutableStateOf(false) }
+    var episodeRetry by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf("") }
     var playerUrl by remember { mutableStateOf<String?>(null) }
@@ -503,7 +550,7 @@ private fun RobinApp() {
     }
     var favorites by remember { mutableStateOf(store.favorites()) }
     var watched by remember { mutableStateOf(store.watched()) }
-    fun closeDetails() { playerUrl = null; selected = null; chosenEpisode = null; episodeList = emptyList() }
+    fun closeDetails() { playerUrl = null; selected = null; chosenEpisode = null; episodeList = emptyList(); loadingEpisodes = false; episodeLoadError = false }
     BackHandler(playerUrl != null || selected != null) {
         if (playerUrl != null) playerUrl = null else closeDetails()
     }
@@ -514,12 +561,23 @@ private fun RobinApp() {
         movies = m; series = s; loading = false
         if (m.isEmpty() && s.isEmpty()) message = "Could not load FarsiPlex. Check your connection and try Refresh."
     }
-    LaunchedEffect(selected?.page) {
+    LaunchedEffect(selected?.page, episodeRetry) {
         val item = selected
         if (item != null && item.series) {
-            episodeList = try { readEpisodes(item.page) } catch (_: Exception) { emptyList() }
-            chosenSeason = episodeList.firstOrNull()?.season ?: 1
+            loadingEpisodes = true
+            episodeLoadError = false
+            episodeList = emptyList()
             chosenEpisode = null
+            try {
+                episodeList = readEpisodes(item.page)
+                chosenSeason = episodeList.firstOrNull()?.season ?: 1
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                episodeLoadError = true
+            } finally {
+                loadingEpisodes = false
+            }
         }
     }
     Column(Modifier.fillMaxSize().background(background).padding(horizontal = 14.dp)) {
@@ -559,13 +617,20 @@ private fun RobinApp() {
                         }
                     }
                     if (item.series) {
-                        if (episodeList.isEmpty()) {
-                            item { Text("Episodes may still be loading, or this series has no episode links available.", color = Color.LightGray) }
-                            item { TvButton(onClick = { playerUrl = item.page }) { Text("Open series page") } }
+                        if (loadingEpisodes) {
+                            item { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Text("Loading episodes…", color = Color.LightGray)
+                            } }
+                        } else if (episodeList.isEmpty()) {
+                            item { Text(if (episodeLoadError) "Could not load episodes. Check your connection and retry."
+                                else "No published episode links were found.", color = Color.LightGray) }
+                            item { TvButton(onClick = { episodeRetry++ }) { Text("Retry episodes") } }
+                            item { TvButton(onClick = { playerUrl = item.page }, outlined = true) { Text("Open provider series page") } }
                         } else {
                             item { Text("Choose season", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
                             item {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     episodeList.map { it.season }.distinct().forEach { season ->
                                         if (season == chosenSeason) TvButton(onClick = { chosenSeason = season }) { Text("Season $season") }
                                         else TvButton(outlined = true, onClick = { chosenSeason = season }) { Text("Season $season") }
@@ -643,7 +708,7 @@ private fun RobinApp() {
                             .border(if (cardFocused) 3.dp else 1.dp,
                                 if (cardFocused) Color(0xFFFFD600) else panel, RoundedCornerShape(10.dp))
                             .background(panel, RoundedCornerShape(10.dp))
-                            .clickable { selected = item; chosenEpisode = null; episodeList = emptyList() }
+                            .clickable { selected = item; chosenEpisode = null; episodeList = emptyList(); loadingEpisodes = item.series; episodeLoadError = false }
                             .padding(8.dp)) {
                             if (item.poster != null) AsyncImage(model = ImageRequest.Builder(context).data(item.poster).crossfade(true).build(),
                                 contentDescription = item.title, modifier = Modifier.fillMaxWidth().height(200.dp))
