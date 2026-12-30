@@ -1,0 +1,39 @@
+name: Publish RobinPersianFilm Version13 (MovieLand timing fix)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version13.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and download Android build 176
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh run view 52646387557 --json conclusion --jq .conclusion)" = success
+          test "$(gh run view 52646387557 --json headSha --jq .headSha)" = 8dab26adf4419b01778ab41679fd13ab0cc7b7b4
+          gh run download 52646387557 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          unzip -tq verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm-Test.apk
+      - name: Publish Version13 without replacing previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version13 RobinPersianFilm-Test.apk \
+            --target 8dab26adf4419b01778ab41679fd13ab0cc7b7b4 \
+            --title "RobinPersianFilm Version13 - MovieLand timing fix (1.61.0)" \
+            --notes "Android 1.61.0 test build #176. Waits for the rendered selected episode and ordinary provider Watch control; scrolls the selected card into view before one activation. Provider prompts remain intact. Offline timing tests and Android build passed; live device playback is not verified. Version10 is unchanged. If an older Test APK cannot be updated due to the debug signing key, uninstall only the Test app first."
