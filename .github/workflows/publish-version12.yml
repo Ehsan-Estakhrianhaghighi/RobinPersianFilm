@@ -1,0 +1,40 @@
+name: Publish RobinPersianFilm Version12 (MovieLand Watch test)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version12.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and download Android build 174
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh run view 52643935199 --json conclusion --jq .conclusion)" = success
+          test "$(gh run view 52643935199 --json headSha --jq .headSha)" = 387d5468bba0e84928bfed5a47303e785a83622c
+          gh run download 52643935199 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          unzip -tq verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm-Test.apk
+
+      - name: Publish Version12 without replacing previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version12 RobinPersianFilm-Test.apk \
+            --target 387d5468bba0e84928bfed5a47303e785a83622c \
+            --title "RobinPersianFilm Version12 - MovieLand Watch test (1.60.0)" \
+            --notes "Android 1.60.0 test build #174. Includes hydrated MovieLand episode metadata and a user-initiated Watch action through the provider's normal interface. Android compilation passed; live device playback is not yet verified. Separate test package; Version10 is unchanged. If an older Test APK has a different debug signing key, uninstall only the Test app before installation."
