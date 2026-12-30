@@ -497,10 +497,10 @@ private class MovieLandCatalogReader(private val context: Context, private val s
         update(collected.values.toList())
         val added = collected.size - initialCount
         when {
-            blocked -> "Provider requires interaction. Browse provider catalog to continue."
-            end && collected.isNotEmpty() -> "$added new titles. End of the currently visible catalog."
-            collected.isEmpty() -> "No rendered titles found yet. Try Load more or Browse provider catalog."
-            else -> "$added new titles. Choose Load more titles to continue."
+            blocked -> "More titles are unavailable right now. Try again later."
+            end && collected.isNotEmpty() -> if (added > 0) "More titles loaded." else "No additional titles found."
+            collected.isEmpty() -> "No additional titles could be loaded. Try again."
+            else -> if (added > 0) "More titles loaded. Select Load more to continue." else "No additional titles yet. Select Load more to try again."
         }
     }
     fun close() {
@@ -546,11 +546,9 @@ private suspend fun readCombinedCatalog(series: Boolean): List<TitleItem> = with
     val plex = try { readCatalog(series) } catch (_: Exception) { emptyList() }
     val land = try { readFarsiLandCatalog(series) } catch (_: Exception) { emptyList() }
     val movieLand = try { readMovieLandCatalog(series) } catch (_: Exception) { emptyList() }
-    // Prefer FarsiPlex regardless of the order in which providers were fetched.
-    // Keep first-party catalog order as the fallback when publish dates are absent.
-    val seenTitles = mutableSetOf<String>()
-    (plex + land + movieLand).mapIndexed { index, item -> item.copy(catalogRank = index) }
-        .filter { seenTitles.add(if (isMovieLandPage(it.page)) "movieland:" + it.page else titleIdentity(it)) }
+    // Keep all distinct title records internally. The app grid groups matching
+    // movie/series names into one card without exposing provider identities.
+    (plex + land + movieLand).distinctBy { it.page }.mapIndexed { index, item -> item.copy(catalogRank = index) }
         .let(::catalogNewest)
 }
 
@@ -810,7 +808,6 @@ private fun RobinApp() {
     var tab by remember { mutableStateOf(Tab.Home) }
     var catalogOrder by remember { mutableStateOf(CatalogOrder.Newest) }
     var search by remember { mutableStateOf("") }
-    var movieLandOnly by remember { mutableStateOf(false) }
     var catalogPagingBusy by remember { mutableStateOf(false) }
     var movieLandMovieStatus by remember { mutableStateOf("") }
     var movieLandSeriesStatus by remember { mutableStateOf("") }
@@ -833,8 +830,15 @@ private fun RobinApp() {
     var playerUrl by remember { mutableStateOf<String?>(null) }
     var resolvingPlayer by remember { mutableStateOf(false) }
     var movieLandPlayRequest by remember { mutableStateOf<MovieLandPlayRequest?>(null) }
+    fun closePlayer() { playerUrl = null; movieLandPlayRequest = null }
+    fun closeDetails() { closePlayer(); selected = null; chosenEpisode = null; episodeList = emptyList(); loadingEpisodes = false; episodeLoadError = false }
     fun openPlayback(page: String, request: MovieLandPlayRequest? = if (isMovieLandPage(page)) MovieLandPlayRequest() else null) {
-        if (isMovieLandPage(page)) { openMovieLandActivity(context, page, request); return }
+        if (isMovieLandPage(page)) {
+            // Return to the same unified catalog tab, not the title or website.
+            closeDetails()
+            openMovieLandActivity(context, page, request ?: MovieLandPlayRequest())
+            return
+        }
         scope.launch {
             movieLandPlayRequest = request
             resolvingPlayer = true
@@ -864,22 +868,23 @@ private fun RobinApp() {
     }
     var favorites by remember { mutableStateOf(store.favorites()) }
     var watched by remember { mutableStateOf(store.watched()) }
-    fun closePlayer() { playerUrl = null; movieLandPlayRequest = null }
-    fun closeDetails() { closePlayer(); selected = null; chosenEpisode = null; episodeList = emptyList(); loadingEpisodes = false; episodeLoadError = false }
-    BackHandler(playerUrl != null || selected != null) {
-        if (playerUrl != null) closePlayer() else closeDetails()
-    }
+    BackHandler(playerUrl != null || selected != null) { closeDetails() }
     LaunchedEffect(Unit) {
         loading = true
         val m = try { readCombinedCatalog(false) } catch (_: Exception) { emptyList() }
         val s = try { readCombinedCatalog(true) } catch (_: Exception) { emptyList() }
         movies = m; series = s; loading = false
-        if (m.isEmpty() && s.isEmpty()) message = "Could not load FarsiPlex. Check your connection and try Refresh."
+        if (m.isEmpty() && s.isEmpty()) message = "Could not load the catalog. Check your connection and try Refresh."
     }
-    LaunchedEffect(movieLandOnly, tab, loading, catalogPagingBusy) {
-        if (movieLandOnly && !loading && !catalogPagingBusy) {
-            if (tab == Tab.Movies && movieLandMovieStatus.isBlank()) loadMoreMovieLand(false)
-            if (tab == Tab.Series && movieLandSeriesStatus.isBlank()) loadMoreMovieLand(true)
+    LaunchedEffect(tab, loading, catalogPagingBusy, selected, playerUrl) {
+        if (!loading && !catalogPagingBusy && selected == null && playerUrl == null) {
+            // Enrich the unified tabs progressively without a visible source filter.
+            when {
+                tab == Tab.Movies && movieLandMovieStatus.isBlank() -> loadMoreMovieLand(false)
+                tab == Tab.Series && movieLandSeriesStatus.isBlank() -> loadMoreMovieLand(true)
+                tab == Tab.Home && movieLandMovieStatus.isBlank() -> loadMoreMovieLand(false)
+                tab == Tab.Home && movieLandSeriesStatus.isBlank() -> loadMoreMovieLand(true)
+            }
         }
     }
     LaunchedEffect(selected?.page, episodeRetry) {
@@ -920,10 +925,13 @@ private fun RobinApp() {
         }
         when {
             playerUrl != null -> {
-                FarsiWebPlayer(url = playerUrl!!, onExit = { closePlayer() }, modifier = Modifier.fillMaxWidth().weight(1f), movieLandPlayRequest = movieLandPlayRequest)
+                FarsiWebPlayer(url = playerUrl!!, onExit = { closeDetails() }, modifier = Modifier.fillMaxWidth().weight(1f), movieLandPlayRequest = movieLandPlayRequest)
             }
             selected != null -> {
                 val item = selected!!
+                val variants = remember(item.page, movies, series) {
+                    (if (item.series) series else movies).filter { titleIdentity(it) == titleIdentity(item) }.distinctBy { it.page }
+                }
                 LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item { TvTextButton(onClick = { closeDetails() }) { Text("← Back") } }
                     item { Text(item.title, color = Color.White, fontSize = 27.sp, fontWeight = FontWeight.Bold) }
@@ -933,9 +941,21 @@ private fun RobinApp() {
                                 modifier = Modifier.size(width = 110.dp, height = 155.dp))
                             Column(Modifier.padding(start = 16.dp)) {
                                 Text(if (item.series) "TV Series" else "Movie", color = Color.LightGray)
-                                Text("Choose a player and video quality inside RobinPersianFilm. Some sources require an unlock step before playing.", color = Color.LightGray)
+                                Text("Watch inside RobinPersianFilm.", color = Color.LightGray)
                                 TvTextButton(onClick = { store.favorite(item.page); favorites = store.favorites() }) { Text(if (item.page in favorites) "♥ Saved" else "♡ My List") }
                             }
+                        }
+                    }
+                    if (variants.size > 1) {
+                        item {
+                            TvTextButton(onClick = {
+                                val index = variants.indexOfFirst { it.page == item.page }
+                                selected = variants[(index + 1) % variants.size]
+                                chosenEpisode = null
+                                episodeList = emptyList()
+                                loadingEpisodes = item.series
+                                episodeLoadError = false
+                            }) { Text("Try another playback option") }
                         }
                     }
                     if (item.series) {
@@ -948,7 +968,6 @@ private fun RobinApp() {
                             item { Text(if (episodeLoadError) "Could not load episodes. Check your connection and retry."
                                 else "No episode records were found.", color = Color.LightGray) }
                             item { TvButton(onClick = { episodeRetry++ }) { Text("Retry episodes") } }
-                            item { TvButton(onClick = { if (isMovieLandPage(item.page)) openMovieLandActivity(context, item.page, null) else { movieLandPlayRequest = null; playerUrl = item.page } }, outlined = true) { Text("Open provider series page") } }
                         } else {
                             item { Text("Choose season", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
                             item {
@@ -983,7 +1002,6 @@ private fun RobinApp() {
                     } else {
                         item { TvButton(onClick = { store.mark(item.page); watched = store.watched(); openPlayback(item.page) }, enabled = !resolvingPlayer) { Text(if (resolvingPlayer) "Opening player…" else "▶ Play movie") } }
                     }
-                    item { Text(if (isMovieLandPage(item.page)) "MovieLand opens in its own in-app player. If the picture is unavailable, use the provider quality controls or Chrome player." else "Playback stays inside RobinPersianFilm. Complete a provider-required unlock if shown. Player and quality options appear as they become available.", color = Color.LightGray, fontSize = 13.sp) }
                     item { Spacer(Modifier.height(24.dp)) }
                 }
             }
@@ -997,38 +1015,27 @@ private fun RobinApp() {
                 }
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (message.isNotBlank()) Text(message, color = Color.Yellow)
-                if (tab == Tab.Home || tab == Tab.Movies || tab == Tab.Series) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TvButton(onClick = { movieLandOnly = false }, outlined = movieLandOnly) { Text("All sources") }
-                        TvButton(onClick = {
-                            movieLandOnly = true
-                            if (tab == Tab.Home) tab = Tab.Movies
-                        }, outlined = !movieLandOnly) { Text("MovieLand") }
-                    }
-                }
-                if (movieLandOnly && (tab == Tab.Movies || tab == Tab.Series)) {
+                if (tab == Tab.Movies || tab == Tab.Series) {
                     val forSeries = tab == Tab.Series
                     val catalogStatus = if (forSeries) movieLandSeriesStatus else movieLandMovieStatus
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        if (catalogPagingBusy) LinearProgressIndicator(Modifier.weight(1f))
+                        else Text(catalogStatus, color = Color.LightGray, fontSize = 12.sp, maxLines = 2, modifier = Modifier.weight(1f))
                         TvTextButton(onClick = { loadMoreMovieLand(forSeries) }) {
-                            Text(if (catalogPagingBusy) "Loading…" else "Load more titles")
+                            Text(if (catalogPagingBusy) "Loading…" else "Load more")
                         }
-                        TvTextButton(onClick = {
-                            openMovieLandActivity(context, movieLandSite + if (forSeries) "/series" else "/movies", null)
-                        }) { Text("Browse provider catalog") }
                     }
-                    if (catalogStatus.isNotBlank()) Text(catalogStatus, color = Color.LightGray, fontSize = 12.sp)
                 }
-                val baseMovies = if (movieLandOnly && tab != Tab.History && tab != Tab.Favorites) movies.filter { isMovieLandPage(it.page) } else movies
-                val baseSeries = if (movieLandOnly && tab != Tab.History && tab != Tab.Favorites) series.filter { isMovieLandPage(it.page) } else series
+                val baseMovies = movies.distinctBy(::titleIdentity)
+                val baseSeries = series.distinctBy(::titleIdentity)
                 val listed = when (tab) {
                     Tab.Home -> if (search.isNotBlank()) baseMovies + baseSeries else (0 until maxOf(minOf(baseMovies.size, 12), minOf(baseSeries.size, 12))).flatMap { index ->
                         listOfNotNull(baseMovies.getOrNull(index), baseSeries.getOrNull(index))
                     }
                     Tab.Movies -> baseMovies
                     Tab.Series -> baseSeries
-                    Tab.History -> (movies + series).filter { it.page in watched }
-                    Tab.Favorites -> (movies + series).filter { it.page in favorites }
+                    Tab.History -> (movies + series).filter { it.page in watched }.distinctBy(::titleIdentity)
+                    Tab.Favorites -> (movies + series).filter { it.page in favorites }.distinctBy(::titleIdentity)
                 }.filter { search.isBlank() || it.title.contains(search, ignoreCase = true) }
                     .let { if (tab == Tab.Home || tab == Tab.Movies || tab == Tab.Series)
                         displayCatalog(it, catalogOrder) else it }
@@ -1070,7 +1077,7 @@ private fun RobinApp() {
                                 contentDescription = item.title, modifier = Modifier.fillMaxWidth().height(200.dp))
                             else Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) { Text("🎬", fontSize = 40.sp) }
                             Text(item.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text((if (item.series) "Series · Episodes" else "Movie · Play") + if (isMovieLandPage(item.page)) " · MovieLand" else "", color = accent, fontSize = 12.sp)
+                            Text(if (item.series) "Series · Episodes" else "Movie · Play", color = accent, fontSize = 12.sp)
                         }
                     }
                 }
@@ -2324,32 +2331,68 @@ private fun movieLandUiPlayScript(request: MovieLandPlayRequest): String {
 }
 
 
-private fun openMovieLandActivity(context: Context, page: String, request: MovieLandPlayRequest?) {
+
+private fun openMovieLandActivity(context: Context, page: String, request: MovieLandPlayRequest) {
     val intent = android.content.Intent(context, MovieLandPlaybackActivity::class.java)
         .putExtra("page", page)
-        .putExtra("autoWatch", request != null)
-        .putExtra("season", request?.season ?: 0)
-        .putExtra("episode", request?.episode ?: 0)
+        .putExtra("season", request.season ?: 0)
+        .putExtra("episode", request.episode ?: 0)
     context.startActivity(intent)
 }
 
-// Keep MovieLand's normal provider page in a dedicated, native Android window.
-// No Compose AndroidView hosting, custom media URL extraction, or access workarounds.
+// Only public, ordinary HTML media readiness. No media address or private
+// player state is collected. Align a genuinely ready video before uncovering it.
+private val movieLandVideoReadyProbe = """
+(function(){
+  const path=location.pathname.replace(/^\/(?:fa|en|ps)(?=\/)/,'');
+  if(!path.startsWith('/watch/'))return JSON.stringify({watch:false,ready:false});
+  const visible=e=>!!e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).display!=='none';
+  const dialog=Array.from(document.querySelectorAll('[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]')).some(visible);
+  const list=Array.from(document.querySelectorAll('video'));
+  const v=list.find(x=>!x.paused&&x.videoWidth>0)||list.find(x=>x.videoWidth>0)||list[0];
+  if(!v)return JSON.stringify({watch:true,ready:false,dialog});
+  const q=typeof v.getVideoPlaybackQuality==='function'?v.getVideoPlaybackQuality():null;
+  const ready=v.videoWidth>0&&v.videoHeight>0&&(v.readyState>=2||(q&&q.totalVideoFrames>0));
+  if(ready&&!dialog&&!window.__robinAlignedVideo){
+    window.__robinAlignedVideo=true;
+    const r=v.getBoundingClientRect();
+    if(r.width>0&&r.height>0&&(r.top<0||r.bottom>window.innerHeight))
+      v.scrollIntoView({block:'center',inline:'nearest',behavior:'auto'});
+  }
+  return JSON.stringify({watch:true,ready:!!ready,dialog,error:v.error?v.error.code:0});
+})()
+""".trimIndent()
+
+// Keep the proven native WebView renderer. The loading cover is a normal
+// Android sibling, never a software layer or a detached/hidden WebView.
 class MovieLandPlaybackActivity : ComponentActivity() {
     private val work = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate)
+    private var sessionJob: kotlinx.coroutines.Job? = null
     private lateinit var web: WebView
     private lateinit var root: FrameLayout
-    private lateinit var status: android.widget.TextView
+    private lateinit var cover: FrameLayout
+    private lateinit var loadingText: android.widget.TextView
+    private lateinit var spinner: android.widget.ProgressBar
+    private lateinit var retry: android.widget.Button
     private var completedPage = ""
     private var fullHost: FrameLayout? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
     private var oldUiFlags = 0
+    private var closing = false
+    private var pictureReady = false
+    private var enteredWatch = false
+    private var watchLoadTime = 0L
+    private var failed = false
+    private lateinit var originalPage: String
+    private lateinit var request: MovieLandPlayRequest
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val page = intent.getStringExtra("page").orEmpty()
-        if (!isMovieLandPage(page) || !page.startsWith("https://")) { finish(); return }
+        originalPage = intent.getStringExtra("page").orEmpty()
+        if (!isMovieLandPage(originalPage) || !originalPage.startsWith("https://")) { finish(); return }
+        request = MovieLandPlayRequest(intent.getIntExtra("season", 0).takeIf { it > 0 },
+            intent.getIntExtra("episode", 0).takeIf { it > 0 })
         val px = resources.displayMetrics.density
         fun dp(n: Int) = (n * px).toInt()
         root = FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
@@ -2357,42 +2400,39 @@ class MovieLandPlaybackActivity : ComponentActivity() {
             orientation = android.widget.LinearLayout.VERTICAL
             setBackgroundColor(0xFF101015.toInt())
         }
-        val row = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
         val back = android.widget.Button(this).apply {
-            text = "Back"
-            setOnClickListener { if (fullHost != null) exitFullscreen(true) else finish() }
+            text = "← Back to catalog"
+            setOnClickListener { finishPlayback() }
         }
-        val browser = android.widget.Button(this).apply {
-            text = "Chrome player"
-            setOnClickListener {
-                val target = web.url?.takeIf { isMovieLandPage(it) && it.startsWith("https://") } ?: page
-                val uri = android.net.Uri.parse(target)
-                // Chrome Custom Tabs uses the installed browser's actual media
-                // pipeline and session, without proxying any provider media.
-                try {
-                    val tab = androidx.browser.customtabs.CustomTabsIntent.Builder().setShowTitle(true).build()
-                    tab.intent.setPackage("com.android.chrome")
-                    tab.launchUrl(this@MovieLandPlaybackActivity, uri)
-                } catch (_: Exception) {
-                    try {
-                        androidx.browser.customtabs.CustomTabsIntent.Builder().setShowTitle(true).build()
-                            .launchUrl(this@MovieLandPlaybackActivity, uri)
-                    } catch (_: Exception) {
-                        android.widget.Toast.makeText(this@MovieLandPlaybackActivity, "No browser available", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
+        column.addView(back, android.widget.LinearLayout.LayoutParams(-1, -2))
+        val playerFrame = FrameLayout(this)
+        cover = FrameLayout(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isClickable = true
+            isFocusable = true
         }
-        row.addView(back, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(browser, android.widget.LinearLayout.LayoutParams(0, -2, 2f))
-        column.addView(row, android.widget.LinearLayout.LayoutParams(-1, -2))
-        status = android.widget.TextView(this).apply {
-            text = "Opening MovieLand…"
-            setTextColor(android.graphics.Color.LTGRAY)
-            textSize = 12f
-            setPadding(dp(10), dp(3), dp(10), dp(3))
+        val center = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER
+            setPadding(dp(24), dp(12), dp(24), dp(12))
         }
-        column.addView(status, android.widget.LinearLayout.LayoutParams(-1, -2))
+        spinner = android.widget.ProgressBar(this).apply { isIndeterminate = true }
+        center.addView(spinner, android.widget.LinearLayout.LayoutParams(dp(44), dp(44)))
+        loadingText = android.widget.TextView(this).apply {
+            text = "Loading video…"
+            textSize = 17f
+            gravity = android.view.Gravity.CENTER
+            setTextColor(android.graphics.Color.WHITE)
+            setPadding(0, dp(16), 0, dp(8))
+        }
+        center.addView(loadingText, android.widget.LinearLayout.LayoutParams(-1, -2))
+        retry = android.widget.Button(this).apply {
+            text = "Try again"
+            visibility = View.GONE
+            setOnClickListener { startPlayback() }
+        }
+        center.addView(retry, android.widget.LinearLayout.LayoutParams(-2, -2))
+        cover.addView(center, FrameLayout.LayoutParams(-1, -2, android.view.Gravity.CENTER))
         web = WebView(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
             setLayerType(View.LAYER_TYPE_NONE, null)
@@ -2410,22 +2450,32 @@ class MovieLandPlaybackActivity : ComponentActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     completedPage = ""
-                    status.text = "Loading MovieLand…"
+                    if (closing || failed) return
+                    val watch = movieLandPagePath(url)?.startsWith("/watch/") == true
+                    if (watch) watchLoadTime = android.os.SystemClock.elapsedRealtime()
+                    pictureReady = false
+                    showLoading(if (watch) "Loading video…" else "Opening selected video…")
                 }
                 override fun onPageFinished(view: WebView?, url: String?) {
                     completedPage = url.orEmpty()
-                    status.text = if (movieLandPagePath(url)?.startsWith("/watch/") == true)
-                        "Provider player" else "MovieLand • choose a title or episode"
                 }
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val target = request?.url ?: return true
-                    return request.isForMainFrame && (target.scheme != "https" || !isMovieLandPage(target.toString()))
+                    if (!request.isForMainFrame) return false
+                    val targetPath = movieLandPagePath(target.toString())
+                    if (target.scheme != "https" || targetPath == null) return true
+                    if (targetPath.startsWith("/watch/")) return false
+                    // No detail-page or website browsing once the watch page is reached.
+                    return enteredWatch || targetPath != movieLandPagePath(originalPage)
                 }
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                     if (view == null || callback == null) return
-                    if (fullHost != null) { callback.onCustomViewHidden(); return }
+                    if (closing || failed || fullHost != null || movieLandPagePath(web.url)?.startsWith("/watch/") != true) {
+                        callback.onCustomViewHidden()
+                        return
+                    }
                     val host = FrameLayout(this@MovieLandPlaybackActivity).apply {
                         setBackgroundColor(android.graphics.Color.BLACK)
                     }
@@ -2434,6 +2484,10 @@ class MovieLandPlaybackActivity : ComponentActivity() {
                     root.addView(host, FrameLayout.LayoutParams(-1, -1))
                     fullHost = host
                     fullCallback = callback
+                    pictureReady = true
+                    cover.visibility = View.GONE
+                    web.isFocusable = true
+                    web.isFocusableInTouchMode = true
                     oldUiFlags = window.decorView.systemUiVisibility
                     window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
                         View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
@@ -2446,80 +2500,145 @@ class MovieLandPlaybackActivity : ComponentActivity() {
                 override fun onHideCustomView() { exitFullscreen(false) }
             }
         }
-        column.addView(web, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+        playerFrame.addView(web, FrameLayout.LayoutParams(-1, -1))
+        playerFrame.addView(cover, FrameLayout.LayoutParams(-1, -1))
+        column.addView(playerFrame, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(column, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (fullHost != null) exitFullscreen(true) else finish()
-            }
+            override fun handleOnBackPressed() { finishPlayback() }
         })
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        web.loadUrl(page)
-        if (intent.getBooleanExtra("autoWatch", false)) {
-            val request = MovieLandPlayRequest(intent.getIntExtra("season", 0).takeIf { it > 0 },
-                intent.getIntExtra("episode", 0).takeIf { it > 0 })
-            work.launch {
-                val script = movieLandUiPlayScript(request)
-                val originalPath = movieLandPagePath(page)
-                val deadline = android.os.SystemClock.elapsedRealtime() + 35000L
-                var clickedAt: Long? = null
-                try {
-                    while (android.os.SystemClock.elapsedRealtime() < deadline) {
-                        val path = movieLandPagePath(web.url)
-                        if (path?.startsWith("/watch/") == true) break
-                        if (path == originalPath && movieLandPagePath(completedPage) == originalPath) {
-                            val raw = kotlinx.coroutines.withTimeoutOrNull(1800) { movieLandEvaluate(web, script) }
-                            val result = raw?.let { JSONTokener(it).nextValue() as? String }
-                            if (result == "manual" || result == "player") break
-                            if (result == "clicked" && clickedAt == null) {
-                                clickedAt = android.os.SystemClock.elapsedRealtime()
-                                status.text = "Opening selected video…"
+        startPlayback()
+    }
+
+    private fun showLoading(text: String) {
+        if (closing || failed) return
+        loadingText.text = text
+        spinner.visibility = View.VISIBLE
+        retry.visibility = View.GONE
+        cover.visibility = View.VISIBLE
+        cover.bringToFront()
+        if (::web.isInitialized) { web.isFocusableInTouchMode = false; web.isFocusable = false }
+        cover.requestFocus()
+    }
+
+    private fun showFailure(text: String) {
+        if (closing) return
+        failed = true
+        pictureReady = false
+        exitFullscreen(true)
+        loadingText.text = text
+        spinner.visibility = View.GONE
+        retry.visibility = View.VISIBLE
+        cover.visibility = View.VISIBLE
+        cover.bringToFront()
+        web.isFocusableInTouchMode = false
+        web.isFocusable = false
+        web.stopLoading()
+        web.evaluateJavascript("(function(){document.querySelectorAll('video,audio').forEach(function(v){v.pause();});})()", null)
+        web.onPause()
+        retry.requestFocus()
+    }
+
+    private fun startPlayback() {
+        sessionJob?.cancel()
+        failed = false
+        enteredWatch = false
+        watchLoadTime = 0L
+        pictureReady = false
+        completedPage = ""
+        showLoading("Opening selected video…")
+        web.onResume()
+        web.stopLoading()
+        web.loadUrl(originalPage)
+        sessionJob = work.launch {
+            val script = movieLandUiPlayScript(request)
+            val originalPath = movieLandPagePath(originalPage)
+            val started = android.os.SystemClock.elapsedRealtime()
+            var watchStarted: Long? = null
+            var clicked = false
+            try {
+                while (!closing && !failed) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val path = movieLandPagePath(web.url)
+                    val atWatch = path?.startsWith("/watch/") == true
+                    if (atWatch) {
+                        enteredWatch = true
+                        if (watchStarted == null || watchLoadTime > (watchStarted ?: 0L)) watchStarted = maxOf(now, watchLoadTime)
+                        if (!pictureReady && fullHost == null) {
+                            val raw = kotlinx.coroutines.withTimeoutOrNull(1600) { movieLandEvaluate(web, movieLandVideoReadyProbe) }
+                            val info = try { raw?.let { JSONTokener(it).nextValue() as? String }?.let { org.json.JSONObject(it) } }
+                                catch (_: Exception) { null }
+                            if (info?.optBoolean("dialog") == true) {
+                                showFailure("This video requires a provider confirmation. Playback cannot start automatically.")
+                                break
                             }
-                            if (clickedAt != null && android.os.SystemClock.elapsedRealtime() - clickedAt > 5000) break
-                        } else if (completedPage.isNotBlank() && path != originalPath && path == movieLandPagePath(completedPage)) break
-                        delay(450)
-                    }
-                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                catch (_: Exception) { status.text = "Use the provider's Watch button to continue" }
-            }
-        }
-        // Actual device diagnostics: only the HTML video element's public playback
-        // state, dimensions and decoded-frame count, never resource URLs or tokens.
-        work.launch {
-            while (true) {
-                if (fullHost == null && movieLandPagePath(web.url)?.startsWith("/watch/") == true) {
-                    val raw = try {
-                        kotlinx.coroutines.withTimeoutOrNull(1500) {
-                            movieLandEvaluate(web, """
-(function(){
-  const list=Array.from(document.querySelectorAll('video'));
-  const v=list.find(x=>!x.paused)||list[0];
-  if(!v)return JSON.stringify({found:false});
-  const q=typeof v.getVideoPlaybackQuality==='function'?v.getVideoPlaybackQuality():null;
-  return JSON.stringify({found:true,width:v.videoWidth,height:v.videoHeight,frames:q?q.totalVideoFrames:-1,
-    paused:v.paused,time:v.currentTime,error:v.error?v.error.code:0});
-})()
-""".trimIndent())
+                            if (info?.optBoolean("watch") == true && info.optBoolean("ready")) {
+                                pictureReady = true
+                                cover.visibility = View.GONE
+                                web.isFocusable = true
+                                web.isFocusableInTouchMode = true
+                                web.requestFocus()
+                                web.invalidate()
+                            } else if (now - (watchStarted ?: now) > 45000L) {
+                                showFailure("The video did not start. Please try again.")
+                                break
+                            }
                         }
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                    catch (_: Exception) { null }
-                    val info = try { raw?.let { JSONTokener(it).nextValue() as? String }?.let { org.json.JSONObject(it) } }
-                    catch (_: Exception) { null }
-                    if (info?.optBoolean("found") == true) {
-                        val w = info.optInt("width")
-                        val h = info.optInt("height")
-                        val frames = info.optInt("frames", -1)
-                        val seconds = info.optDouble("time", 0.0).toInt()
-                        status.text = "Video: " + w + "×" + h + " • frames: " + (if (frames < 0) "n/a" else frames.toString()) +
-                            " • " + seconds + "s" + (if (info.optInt("error") > 0) " • error " + info.optInt("error") else "")
-                        if (!info.optBoolean("paused") && seconds > 3 && (w == 0 || h == 0 || frames == 0))
-                            status.text = status.text.toString() + " • No video frames; try another provider quality"
-                    } else if (info != null) status.text = "Provider player • video element not accessible for diagnostics"
+                        // Continue observing the top-level route, not the media.
+                        delay(if (pictureReady) 500 else 350)
+                        continue
+                    }
+                    if (enteredWatch) {
+                        // A same-document route transition must not reveal a detail page.
+                        showFailure("Playback ended or the player closed. Please go back or try again.")
+                        break
+                    }
+                    if (now - started > 45000L) {
+                        showFailure("The selected video could not be opened. Please try again.")
+                        break
+                    }
+                    if (path == originalPath && movieLandPagePath(completedPage) == originalPath && !clicked) {
+                        val raw = kotlinx.coroutines.withTimeoutOrNull(1600) { movieLandEvaluate(web, script) }
+                        val result = raw?.let { JSONTokener(it).nextValue() as? String }
+                        if (result == "manual") {
+                            showFailure("This video requires a provider confirmation. Playback cannot start automatically.")
+                            break
+                        }
+                        if (result == "clicked") {
+                            clicked = true
+                            loadingText.text = "Loading video…"
+                        }
+                    } else if (completedPage.isNotBlank() && path != originalPath && path == movieLandPagePath(completedPage)) {
+                        showFailure("The selected video is unavailable. Please try again.")
+                        break
+                    }
+                    delay(350)
                 }
-                delay(2000)
-            }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { if (!closing) showFailure("Could not start playback. Please try again.") }
         }
+    }
+
+    private fun finishPlayback() {
+        if (closing) return
+        closing = true
+        sessionJob?.cancel()
+        if (::root.isInitialized) {
+            root.addView(View(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }, FrameLayout.LayoutParams(-1, -1))
+        }
+        if (::web.isInitialized) web.stopLoading()
+        // Finish the entire player Activity even from fullscreen; never goBack() in web history.
+        finish()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP) finishPlayback()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun exitFullscreen(notifyProvider: Boolean) {
@@ -2533,7 +2652,7 @@ class MovieLandPlaybackActivity : ComponentActivity() {
         web.requestLayout()
         web.invalidate()
     }
-    override fun onResume() { super.onResume(); if (::web.isInitialized) web.onResume() }
+    override fun onResume() { super.onResume(); if (::web.isInitialized && !failed) web.onResume() }
     override fun onPause() { if (::web.isInitialized) web.onPause(); super.onPause() }
     override fun onDestroy() {
         work.cancel()
@@ -3147,6 +3266,7 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
     }
     BackHandler(nativeFullscreen) {
         nativeFullscreen = false
+        onExit()
     }
     LaunchedEffect(nativeFullscreen) {
         if (nativeFullscreen) {
@@ -3156,6 +3276,7 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
     }
     BackHandler(customView != null) {
         closeProviderFullscreen(true)
+        onExit()
     }
     val providerChromeClient = remember(web) {
         object : WebChromeClient() {
