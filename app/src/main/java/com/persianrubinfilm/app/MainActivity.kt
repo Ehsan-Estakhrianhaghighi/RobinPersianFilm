@@ -983,7 +983,7 @@ private fun RobinApp() {
                     } else {
                         item { TvButton(onClick = { store.mark(item.page); watched = store.watched(); openPlayback(item.page) }, enabled = !resolvingPlayer) { Text(if (resolvingPlayer) "Opening player…" else "▶ Play movie") } }
                     }
-                    item { Text(if (isMovieLandPage(item.page)) "MovieLand opens in its own in-app player. If the picture is unavailable, use the provider quality controls or Open in browser." else "Playback stays inside RobinPersianFilm. Complete a provider-required unlock if shown. Player and quality options appear as they become available.", color = Color.LightGray, fontSize = 13.sp) }
+                    item { Text(if (isMovieLandPage(item.page)) "MovieLand opens in its own in-app player. If the picture is unavailable, use the provider quality controls or Chrome player." else "Playback stays inside RobinPersianFilm. Complete a provider-required unlock if shown. Player and quality options appear as they become available.", color = Color.LightGray, fontSize = 13.sp) }
                     item { Spacer(Modifier.height(24.dp)) }
                 }
             }
@@ -2363,11 +2363,24 @@ class MovieLandPlaybackActivity : ComponentActivity() {
             setOnClickListener { if (fullHost != null) exitFullscreen(true) else finish() }
         }
         val browser = android.widget.Button(this).apply {
-            text = "Open in browser"
+            text = "Chrome player"
             setOnClickListener {
                 val target = web.url?.takeIf { isMovieLandPage(it) && it.startsWith("https://") } ?: page
-                try { startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(target))) }
-                catch (_: Exception) { android.widget.Toast.makeText(this@MovieLandPlaybackActivity, "No browser available", android.widget.Toast.LENGTH_SHORT).show() }
+                val uri = android.net.Uri.parse(target)
+                // Chrome Custom Tabs uses the installed browser's actual media
+                // pipeline and session, without proxying any provider media.
+                try {
+                    val tab = androidx.browser.customtabs.CustomTabsIntent.Builder().setShowTitle(true).build()
+                    tab.intent.setPackage("com.android.chrome")
+                    tab.launchUrl(this@MovieLandPlaybackActivity, uri)
+                } catch (_: Exception) {
+                    try {
+                        androidx.browser.customtabs.CustomTabsIntent.Builder().setShowTitle(true).build()
+                            .launchUrl(this@MovieLandPlaybackActivity, uri)
+                    } catch (_: Exception) {
+                        android.widget.Toast.makeText(this@MovieLandPlaybackActivity, "No browser available", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
         row.addView(back, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
