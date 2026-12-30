@@ -1,0 +1,39 @@
+name: Publish RobinPersianFilm Version14 (MovieLand picture fix)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version14.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and download Android build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh run view 52648777908 --json conclusion --jq .conclusion)" = success
+          test "$(gh run view 52648777908 --json headSha --jq .headSha)" = 2652438e8d2051e8be7b48d5aa9550690b4f7be0
+          gh run download 52648777908 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          unzip -tq verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm-Test.apk
+      - name: Publish Version14 without replacing previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version14 RobinPersianFilm-Test.apk \
+            --target 2652438e8d2051e8be7b48d5aa9550690b4f7be0 \
+            --title "RobinPersianFilm Version14 - MovieLand picture fix (1.62.0)" \
+            --notes "Android 1.62.0 test build. Uses normal Android WebView composition and mobile settings for MovieLand, hosts provider fullscreen directly in the Activity, and avoids a loading overlay over the playback page. Automatic selected-episode Watch remains. Android build and offline diagnostics passed; live video on a device is not verified. Version10 is unchanged. If an older Test APK cannot be updated due to the debug signing key, uninstall only the Test app first."
