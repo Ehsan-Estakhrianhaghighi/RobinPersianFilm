@@ -1,0 +1,39 @@
+name: Publish RobinPersianFilm Version15 (MovieLand catalog and player)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version15.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and download Android build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh run view 52651878767 --json conclusion --jq .conclusion)" = success
+          test "$(gh run view 52651878767 --json headSha --jq .headSha)" = 67211a5554e8e03125e632508208ff56bac00899
+          gh run download 52651878767 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          unzip -tq verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm-Test.apk
+      - name: Publish Version15 without replacing previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version15 RobinPersianFilm-Test.apk \
+            --target 67211a5554e8e03125e632508208ff56bac00899 \
+            --title "RobinPersianFilm Version15 - MovieLand catalog and player (1.63.0)" \
+            --notes "Android 1.63.0 test build. Dedicated native MovieLand playback Activity with public video-frame diagnostics and optional Chrome Custom Tab player. MovieLand-only filter, incremental rendered catalog navigation, preserved provider title entries, and search across loaded titles. Provider UI and access conditions remain intact. Android build and synthetic catalog tests passed; device picture and catalog completeness not verified. Version10 unchanged; uninstall only the older Test APK if signing prevents an update."
