@@ -2082,8 +2082,12 @@ private fun movieLandUiPlayScript(request: MovieLandPlayRequest): String {
 @Composable
 private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier = Modifier, movieLandPlayRequest: MovieLandPlayRequest? = null) {
     val context = LocalContext.current
+    val movieLandSession = isMovieLandPage(url)
     var customView by remember { mutableStateOf<View?>(null) }
     var customCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+    var movieLandFullscreenHost by remember { mutableStateOf<FrameLayout?>(null) }
+    var previousWindowUiFlags by remember { mutableIntStateOf(0) }
+    var movieLandPictureStatus by remember(url) { mutableStateOf("") }
     var availablePlayers by remember(url) { mutableStateOf<List<String>>(emptyList()) }
     var availableQualities by remember(url) { mutableStateOf<List<String>>(emptyList()) }
     var selectedPlayer by remember(url) { mutableStateOf("") }
@@ -2200,6 +2204,9 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
     // player makes, including its original short-lived signature. Never infer or
     // manufacture tokens from filenames.
     fun registerObservedMedia(rawUrl: String, wasRequested: Boolean = true) {
+        // Keep MovieLand playback and rendering in its own WebView throughout
+        // the entire session, including temporary navigation states.
+        if (movieLandSession) return
         val uri = try { URI(rawUrl) } catch (_: Exception) { return }
         val host = uri.host?.lowercase().orEmpty()
         val path = uri.path.orEmpty()
@@ -2277,11 +2284,21 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
             // Request the same desktop FarsiPlex layout seen in Chrome on a laptop.
             // Apply before the first load; keep JavaScript, cookies and normal
             // authorized source discovery untouched.
-            settings.userAgentString =
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            settings.loadWithOverviewMode = true
-            settings.useWideViewPort = true
-            settings.builtInZoomControls = true
+            if (movieLandSession) {
+                // The real Android UA allows the provider to choose its Android
+                // player layout rather than the desktop compatibility path.
+                // Keep WebView in the Activity's normal hardware compositor.
+                setLayerType(View.LAYER_TYPE_NONE, null)
+                settings.loadWithOverviewMode = false
+                settings.useWideViewPort = true
+                settings.builtInZoomControls = false
+            } else {
+                settings.userAgentString =
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                settings.loadWithOverviewMode = true
+                settings.useWideViewPort = true
+                settings.builtInZoomControls = true
+            }
             settings.displayZoomControls = false
             settings.javaScriptCanOpenWindowsAutomatically = false
             settings.setSupportMultipleWindows(false)
@@ -2315,7 +2332,7 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                     val observed = request?.url?.toString().orEmpty()
-                    if (observed.isNotEmpty() && view != null) {
+                    if (!movieLandSession && observed.isNotEmpty() && view != null) {
                         view.post { registerObservedMedia(observed) }
                     }
                     // Observe only; let Chromium handle the original request and
@@ -2328,10 +2345,14 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                     lastCompletedPage = ""
                     // Switching source/quality often reloads the SAME final page.
                     // Do not put a blocking spinner over that real player.
-                    if (isMovieLandPage(pageUrl)) {
-                        // MovieLand handles episode, quality and playback controls in-page.
-                        showWebContent = false
-                        playerMessage = "Loading MovieLand…"
+                    if (movieLandSession) {
+                        // Once the provider has entered its own watch page, never
+                        // cover a playing video with the intermediate loading layer.
+                        val watchPage = movieLandPagePath(pageUrl)?.startsWith("/watch/") == true
+                        if (watchPage) movieLandOpening = false
+                        showWebContent = watchPage || !movieLandOpening
+                        movieLandPictureStatus = ""
+                        playerMessage = if (watchPage) "MovieLand player" else "Loading MovieLand…"
                     } else if (isFinalPlayerPage(pageUrl)) {
                         // Wait for the final document to finish loading before revealing
                         // WebView. A slow TV should never show a transitional page.
@@ -2349,12 +2370,13 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                     lastCompletedPage = loadedUrl.orEmpty()
                     val isFinal = isFinalPlayerPage(loadedUrl)
                     if (view == null) return
-                    if (isMovieLandPage(loadedUrl)) {
+                    if (movieLandSession) {
                         val watchPage = movieLandPagePath(loadedUrl)?.startsWith("/watch/") == true
                         if (watchPage) movieLandOpening = false
-                        showWebContent = watchPage || !movieLandOpening
+                        showWebContent = watchPage || !movieLandOpening || !isMovieLandPage(loadedUrl)
                         manualContinuation = false
                         playerMessage = if (watchPage) "MovieLand player" else if (movieLandOpening) "Opening Watch…" else "Use MovieLand’s play and episode controls"
+                        view.post { view.requestLayout(); view.invalidate() }
                         return
                     }
                     view.evaluateJavascript(dismissClosableDisplayAdScript, null)
@@ -2413,7 +2435,8 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                     return request.isForMainFrame && hostname != "farsiplex.com" && hostname != "www.farsiplex.com" && hostname != "farsiland.com" && hostname != "www.farsiland.com" && !isFilmSerialPage(target.toString()) && !isFarsiLandPlaybackPage(target.toString()) && hostname != "farsiland.buzz" && hostname != "www.farsiland.buzz" && hostname != "movieland.af" && hostname != "www.movieland.af"
                 }
             }
-            loadUrl(url)
+            // In MovieLand, install fullscreen callbacks before the very first load.
+            if (!movieLandSession) loadUrl(url)
         }
     }
     // An explicit app Play tap triggers the matching real provider button once.
@@ -2486,6 +2509,9 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
     // information/preview pages until the real playback page appears. A new
     // offerwall (e.g., after a quality change) receives its own single attempt.
     LaunchedEffect(web) {
+        // Never run another provider's page scripts on a MovieLand session,
+        // even while WebView briefly reports about:blank during navigation.
+        if (movieLandSession) return@LaunchedEffect
         while (true) {
             if (isMovieLandPage(web.url)) {
                 // Do not run FarsiPlex auto-navigation/ad-cleaner scripts on MovieLand.
@@ -2625,7 +2651,31 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
             }
         }
     }
-    DisposableEffect(web) { onDispose { web.stopLoading(); web.onPause(); web.destroy() } }
+    // Provider-requested fullscreen video is hosted directly in the Activity,
+    // not in a second Compose AndroidView layered over the existing WebView.
+    // This avoids competing video surfaces on certain Android devices.
+    fun closeProviderFullscreen(notifyProvider: Boolean) {
+        val callback = customCallback
+        val host = movieLandFullscreenHost
+        customCallback = null
+        customView = null
+        movieLandFullscreenHost = null
+        if (host != null) {
+            host.removeAllViews()
+            (host.parent as? ViewGroup)?.removeView(host)
+            activity?.window?.decorView?.systemUiVisibility = previousWindowUiFlags
+            web.visibility = View.VISIBLE
+            web.requestLayout()
+            web.invalidate()
+        }
+        if (notifyProvider) callback?.onCustomViewHidden()
+    }
+    DisposableEffect(web) {
+        onDispose {
+            if (movieLandSession && customView != null) closeProviderFullscreen(true)
+            web.stopLoading(); web.onPause(); web.destroy()
+        }
+    }
     BackHandler(nativeFullscreen) {
         nativeFullscreen = false
     }
@@ -2636,14 +2686,95 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
         }
     }
     BackHandler(customView != null) {
-        customCallback?.onCustomViewHidden(); customView = null; customCallback = null
+        closeProviderFullscreen(true)
     }
-    web.webChromeClient = remember(web) {
+    val providerChromeClient = remember(web) {
         object : WebChromeClient() {
             override fun onShowCustomView(view: View?, callback: WebChromeClient.CustomViewCallback?) {
-                customView = view; customCallback = callback
+                if (view == null || callback == null) return
+                if (customView != null) { callback.onCustomViewHidden(); return }
+                customView = view
+                customCallback = callback
+                if (movieLandSession) {
+                    val content = activity?.findViewById<ViewGroup>(android.R.id.content)
+                    if (content != null) {
+                        val host = FrameLayout(context).apply {
+                            setBackgroundColor(android.graphics.Color.BLACK)
+                            isFocusable = true
+                            isFocusableInTouchMode = true
+                        }
+                        (view.parent as? ViewGroup)?.removeView(view)
+                        host.addView(view, FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                        content.addView(host, ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                        movieLandFullscreenHost = host
+                        host.bringToFront()
+                        web.visibility = View.INVISIBLE
+                        activity?.window?.decorView?.let { decor ->
+                            previousWindowUiFlags = decor.systemUiVisibility
+                            decor.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+                                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        }
+                        host.requestLayout()
+                        host.requestFocus()
+                        view.invalidate()
+                    }
+                }
             }
-            override fun onHideCustomView() { customView = null; customCallback = null }
+            override fun onHideCustomView() { closeProviderFullscreen(false) }
+        }
+    }
+    LaunchedEffect(web, providerChromeClient) {
+        web.webChromeClient = providerChromeClient
+        if (movieLandSession) web.loadUrl(url)
+    }
+    // Probe dimensions/frame counts only. Do not inspect source addresses,
+    // player internals, access mechanisms, or media requests.
+    LaunchedEffect(web, movieLandSession) {
+        if (!movieLandSession) return@LaunchedEffect
+        var lastTime = -1.0
+        var stagnantFrames = 0
+        while (true) {
+            if (movieLandPagePath(web.url)?.startsWith("/watch/") == true && customView == null) {
+                val raw = kotlinx.coroutines.withTimeoutOrNull(1800) {
+                    movieLandEvaluate(web, """
+                        (function(){
+                          const v=Array.from(document.querySelectorAll('video')).find(x=>!x.paused)||
+                            document.querySelector('video');
+                          if(!v)return JSON.stringify({found:false});
+                          const q=typeof v.getVideoPlaybackQuality==='function'?v.getVideoPlaybackQuality():null;
+                          return JSON.stringify({found:true,paused:v.paused,time:v.currentTime,
+                            width:v.videoWidth,height:v.videoHeight,frames:q?q.totalVideoFrames:-1});
+                        })()
+                    """.trimIndent())
+                }
+                val info = try {
+                    raw?.let { JSONTokener(it).nextValue() as? String }?.let { org.json.JSONObject(it) }
+                } catch (_: Exception) { null }
+                if (info?.optBoolean("found") == true && !info.optBoolean("paused")) {
+                    val time = info.optDouble("time", 0.0)
+                    val width = info.optInt("width")
+                    val height = info.optInt("height")
+                    val frames = info.optInt("frames", -1)
+                    val noPicture = width <= 0 || height <= 0 || frames == 0
+                    if (time > 3 && time > lastTime && noPicture) stagnantFrames++
+                    else if (!noPicture) stagnantFrames = 0
+                    lastTime = time
+                    if (stagnantFrames >= 2) {
+                        movieLandPictureStatus = "Audio only detected — try a different quality in the provider player."
+                        web.requestLayout()
+                        web.invalidate()
+                    } else if (!noPicture) movieLandPictureStatus = ""
+                }
+            } else {
+                lastTime = -1.0
+                stagnantFrames = 0
+                movieLandPictureStatus = ""
+            }
+            delay(1800)
         }
     }
     Box(modifier.background(Color.Black)) {
@@ -2788,6 +2919,9 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                 if (nativeChoice == null && playerMessage != "Choose player or video quality") {
                     Text(playerMessage, fontSize = 12.sp, color = Color.LightGray, maxLines = 2, modifier = Modifier.padding(bottom = 5.dp))
                 }
+                if (movieLandSession && movieLandPictureStatus.isNotBlank()) {
+                    Text(movieLandPictureStatus, color = Color(0xFFFFD166), fontSize = 12.sp, maxLines = 2)
+                }
             }
             Box(Modifier.fillMaxSize().weight(1f)) {
                 if (nativeChoice != null) {
@@ -2833,7 +2967,7 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                         revealNativeControls(pause = true)
                     })
                 }
-                if (!showWebContent && nativeChoice == null) {
+                if (!showWebContent && nativeChoice == null && customView == null) {
                     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             CircularProgressIndicator(color = accent)
@@ -2845,7 +2979,7 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                 }
             }
         }
-        customView?.let { view ->
+        customView?.takeIf { movieLandFullscreenHost == null }?.let { view ->
             AndroidView(factory = { parent ->
                 (view.parent as? ViewGroup)?.removeView(view)
                 FrameLayout(parent).apply {

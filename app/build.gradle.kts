@@ -6,7 +6,7 @@ plugins {
 android {
     namespace = "com.persianrubinfilm.app"
     compileSdk = 35
-    defaultConfig { applicationId = "com.robinpersianfilm.app"; minSdk = 24; targetSdk = 35; versionCode = 61; versionName = "1.61.0" }
+    defaultConfig { applicationId = "com.robinpersianfilm.app"; minSdk = 24; targetSdk = 35; versionCode = 62; versionName = "1.62.0" }
     // Keep CI/debug test installs separate from the proven Version10 release.
     // Ephemeral GitHub runners may generate different debug signing keys, so
     // trying to update Version10 in-place produces "App not installed".
