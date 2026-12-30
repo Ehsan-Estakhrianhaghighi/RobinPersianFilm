@@ -1,0 +1,39 @@
+name: Publish RobinPersianFilm Version18 (Expanded category catalog)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version18.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and download Android build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh run view 52684435540 --json conclusion --jq .conclusion)" = success
+          test "$(gh run view 52684435540 --json headSha --jq .headSha)" = 0212e274d8d3fa26f90906e11d4818ac71c8de4e
+          gh run download 52684435540 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          unzip -tq verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm-Test.apk
+      - name: Publish Version18 without replacing previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version18 RobinPersianFilm-Test.apk \
+            --target 0212e274d8d3fa26f90906e11d4818ac71c8de4e \
+            --title "RobinPersianFilm Version18 - Expanded category catalog (1.66.0)" \
+            --notes "Android 1.66.0 test build. Routes the embedded player Back/history transition directly to the catalog. Movie and series catalogs use 50 titles per numbered page, and global search filters all loaded movie and series records before paging. Additional public catalog metadata can be discovered progressively. Existing playback path retained. Android build passed; device Back behavior and catalog completeness require user verification. Previous versions unchanged."
