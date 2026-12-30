@@ -41,6 +41,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -144,6 +145,8 @@ private data class EpisodeItem(val name: String, val page: String, val season: I
 private data class MovieLandPlayRequest(val season: Int? = null, val episode: Int? = null)
 private enum class Tab { Home, Movies, Series, History, Favorites }
 private enum class CatalogOrder { Newest, Alphabetical }
+private const val CATALOG_PAGE_SIZE = 50
+private data class CatalogBatchResult(val status: String, val canContinue: Boolean)
 
 // Normalize presentation differences when comparing titles from two providers.
 // Keep the category in the key, so a movie and series with the same name coexist.
@@ -256,7 +259,7 @@ private fun extractFarsiLandTitles(doc: Document, series: Boolean): List<TitleIt
     for (link in doc.select("a[href]")) {
         val raw = link.absUrl("href")
         if (!isFarsiLandPage(raw)) continue
-        val path = movieLandPagePath(raw) ?: continue
+        val path = try { URI(raw).path.orEmpty() } catch (_: Exception) { continue }
         if (!path.startsWith(prefix) || path.trimEnd('/') == prefix.trimEnd('/')) continue
         val page = raw.substringBefore('?').substringBefore('#').trimEnd('/') + "/"
         val heading = link.selectFirst("h2,h3,h4")?.text() ?: link.closest("h2,h3,h4")?.text()
@@ -451,7 +454,7 @@ private class MovieLandCatalogReader(private val context: Context, private val s
             view = this
         }
     }
-    suspend fun loadMore(update: (List<TitleItem>) -> Unit): String = withContext(Dispatchers.Main) {
+    suspend fun loadMore(update: (List<TitleItem>) -> Unit): CatalogBatchResult = withContext(Dispatchers.Main) {
         val web = getView()
         val initialCount = collected.size
         val deadline = android.os.SystemClock.elapsedRealtime() + 24000L
@@ -496,12 +499,15 @@ private class MovieLandCatalogReader(private val context: Context, private val s
         }
         update(collected.values.toList())
         val added = collected.size - initialCount
-        when {
+        val status = when {
             blocked -> "More titles are unavailable right now. Try again later."
             end && collected.isNotEmpty() -> if (added > 0) "More titles loaded." else "No additional titles found."
             collected.isEmpty() -> "No additional titles could be loaded. Try again."
             else -> if (added > 0) "More titles loaded. Select Load more to continue." else "No additional titles yet. Select Load more to try again."
         }
+        // Continue automatic discovery only while this batch made progress.
+        // A stalled or blocked listing does not cause unlimited repeated requests.
+        CatalogBatchResult(status, !blocked && !end && added > 0)
     }
     fun close() {
         view?.let { it.stopLoading(); it.destroy() }
@@ -801,6 +807,31 @@ private fun TvButton(
 }
 
 @Composable
+private fun CatalogPageSelector(page: Int, pageCount: Int, total: Int, onPage: (Int) -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    val from = if (total == 0) 0 else (page - 1) * CATALOG_PAGE_SIZE + 1
+    val through = minOf(page * CATALOG_PAGE_SIZE, total)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        TextButton(onClick = { onPage(page - 1) }, enabled = page > 1) { Text("‹ Prev") }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            TvTextButton(onClick = { menu = true }) {
+                Text("Page $page / $pageCount", color = Color.White, fontSize = 14.sp)
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                for (number in 1..pageCount) {
+                    DropdownMenuItem(
+                        text = { Text("Page $number" + if (number == page) "  ✓" else "") },
+                        onClick = { menu = false; onPage(number) }
+                    )
+                }
+            }
+        }
+        TextButton(onClick = { onPage(page + 1) }, enabled = page < pageCount) { Text("Next ›") }
+    }
+    Text("$from–$through of $total titles", color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
+}
+
+@Composable
 private fun RobinApp() {
     val context = LocalContext.current
     val store = remember { FarsiStore(context) }
@@ -808,6 +839,12 @@ private fun RobinApp() {
     var tab by remember { mutableStateOf(Tab.Home) }
     var catalogOrder by remember { mutableStateOf(CatalogOrder.Newest) }
     var search by remember { mutableStateOf("") }
+    var moviePage by remember { mutableIntStateOf(1) }
+    var seriesPage by remember { mutableIntStateOf(1) }
+    var searchPage by remember { mutableIntStateOf(1) }
+    var movieCatalogCanContinue by remember { mutableStateOf(true) }
+    var seriesCatalogCanContinue by remember { mutableStateOf(true) }
+    var searchNextSeries by remember { mutableStateOf(false) }
     var catalogPagingBusy by remember { mutableStateOf(false) }
     var movieLandMovieStatus by remember { mutableStateOf("") }
     var movieLandSeriesStatus by remember { mutableStateOf("") }
@@ -857,12 +894,13 @@ private fun RobinApp() {
                     if (forSeries) series = mergeMovieLandCatalog(series, incoming)
                     else movies = mergeMovieLandCatalog(movies, incoming)
                 }
-                if (forSeries) movieLandSeriesStatus = status else movieLandMovieStatus = status
+                if (forSeries) { movieLandSeriesStatus = status.status; seriesCatalogCanContinue = status.canContinue }
+                else { movieLandMovieStatus = status.status; movieCatalogCanContinue = status.canContinue }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (forSeries) movieLandSeriesStatus = "Could not load more titles. Try again."
-                else movieLandMovieStatus = "Could not load more titles. Try again."
+                if (forSeries) { movieLandSeriesStatus = "Could not load more titles. Try again."; seriesCatalogCanContinue = false }
+                else { movieLandMovieStatus = "Could not load more titles. Try again."; movieCatalogCanContinue = false }
             } finally { catalogPagingBusy = false }
         }
     }
@@ -876,10 +914,16 @@ private fun RobinApp() {
         movies = m; series = s; loading = false
         if (m.isEmpty() && s.isEmpty()) message = "Could not load the catalog. Check your connection and try Refresh."
     }
-    LaunchedEffect(tab, loading, catalogPagingBusy, selected, playerUrl) {
+    val searching = search.isNotBlank()
+    LaunchedEffect(tab, loading, catalogPagingBusy, selected, playerUrl, searching, movieCatalogCanContinue, seriesCatalogCanContinue) {
         if (!loading && !catalogPagingBusy && selected == null && playerUrl == null) {
             // Enrich the unified tabs progressively without a visible source filter.
             when {
+                searching && (movieCatalogCanContinue || seriesCatalogCanContinue) -> {
+                    val forSeries = if (searchNextSeries) seriesCatalogCanContinue else !movieCatalogCanContinue
+                    searchNextSeries = !forSeries
+                    loadMoreMovieLand(forSeries)
+                }
                 tab == Tab.Movies && movieLandMovieStatus.isBlank() -> loadMoreMovieLand(false)
                 tab == Tab.Series && movieLandSeriesStatus.isBlank() -> loadMoreMovieLand(true)
                 tab == Tab.Home && movieLandMovieStatus.isBlank() -> loadMoreMovieLand(false)
@@ -913,7 +957,7 @@ private fun RobinApp() {
             Spacer(Modifier.weight(1f))
             if (playerUrl == null && selected == null) {
                 var searchFocused by remember { mutableStateOf(false) }
-                BasicTextField(value = search, onValueChange = { search = it }, singleLine = true,
+                BasicTextField(value = search, onValueChange = { search = it; searchPage = 1 }, singleLine = true,
                     modifier = Modifier.widthIn(min = 110.dp, max = 230.dp)
                         .onFocusChanged { searchFocused = it.hasFocus }
                         .border(if (searchFocused) 2.dp else 0.dp,
@@ -1008,14 +1052,29 @@ private fun RobinApp() {
             else -> {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Tab.entries.forEach { t ->
-                        TvTextButton(onClick = { tab = t }, modifier = Modifier.weight(1f)) {
+                        TvTextButton(onClick = { tab = t; if (searching) { search = ""; searchPage = 1 } }, modifier = Modifier.weight(1f)) {
                             Text(t.name, color = if (tab == t) accent else Color.LightGray, fontSize = 12.sp, maxLines = 1)
                         }
                     }
                 }
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (message.isNotBlank()) Text(message, color = Color.Yellow)
-                if (tab == Tab.Movies || tab == Tab.Series) {
+                if (searching) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        if (catalogPagingBusy || loading) {
+                            LinearProgressIndicator(Modifier.weight(1f))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Searching more titles…", fontSize = 12.sp, color = Color.LightGray)
+                        } else {
+                            Text("All loaded movies and series", color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            TvTextButton(onClick = {
+                                val forSeries = searchNextSeries
+                                searchNextSeries = !forSeries
+                                loadMoreMovieLand(forSeries)
+                            }) { Text("Search more") }
+                        }
+                    }
+                } else if (tab == Tab.Movies || tab == Tab.Series) {
                     val forSeries = tab == Tab.Series
                     val catalogStatus = if (forSeries) movieLandSeriesStatus else movieLandMovieStatus
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1026,26 +1085,49 @@ private fun RobinApp() {
                         }
                     }
                 }
-                val baseMovies = movies.distinctBy(::titleIdentity)
-                val baseSeries = series.distinctBy(::titleIdentity)
-                val listed = when (tab) {
-                    Tab.Home -> if (search.isNotBlank()) baseMovies + baseSeries else (0 until maxOf(minOf(baseMovies.size, 12), minOf(baseSeries.size, 12))).flatMap { index ->
-                        listOfNotNull(baseMovies.getOrNull(index), baseSeries.getOrNull(index))
+                val baseMovies = remember(movies) { movies.distinctBy(::titleIdentity) }
+                val baseSeries = remember(series) { series.distinctBy(::titleIdentity) }
+                // Search the complete in-memory catalog first, not the currently displayed page.
+                val listed = remember(movies, series, tab, search, catalogOrder, watched, favorites) {
+                    val candidates = if (searching) baseMovies + baseSeries else when (tab) {
+                        Tab.Home -> (0 until maxOf(minOf(baseMovies.size, 12), minOf(baseSeries.size, 12))).flatMap { index ->
+                            listOfNotNull(baseMovies.getOrNull(index), baseSeries.getOrNull(index))
+                        }
+                        Tab.Movies -> baseMovies
+                        Tab.Series -> baseSeries
+                        Tab.History -> (movies + series).filter { it.page in watched }.distinctBy(::titleIdentity)
+                        Tab.Favorites -> (movies + series).filter { it.page in favorites }.distinctBy(::titleIdentity)
                     }
-                    Tab.Movies -> baseMovies
-                    Tab.Series -> baseSeries
-                    Tab.History -> (movies + series).filter { it.page in watched }.distinctBy(::titleIdentity)
-                    Tab.Favorites -> (movies + series).filter { it.page in favorites }.distinctBy(::titleIdentity)
-                }.filter { search.isBlank() || it.title.contains(search, ignoreCase = true) }
-                    .let { if (tab == Tab.Home || tab == Tab.Movies || tab == Tab.Series)
-                        displayCatalog(it, catalogOrder) else it }
+                    val matches = candidates.filter { !searching || it.title.contains(search.trim(), ignoreCase = true) }
+                    if (searching || tab == Tab.Home || tab == Tab.Movies || tab == Tab.Series)
+                        displayCatalog(matches, catalogOrder) else matches
+                }
+                val paged = searching || tab == Tab.Movies || tab == Tab.Series
+                val pageCount = maxOf(1, (listed.size + CATALOG_PAGE_SIZE - 1) / CATALOG_PAGE_SIZE)
+                val currentPage = (when {
+                    searching -> searchPage
+                    tab == Tab.Series -> seriesPage
+                    else -> moviePage
+                }).coerceIn(1, pageCount)
+                val pageItems = remember(listed, currentPage, paged) {
+                    if (paged) listed.drop((currentPage - 1) * CATALOG_PAGE_SIZE).take(CATALOG_PAGE_SIZE) else listed
+                }
+                fun changePage(number: Int) {
+                    val valid = number.coerceIn(1, pageCount)
+                    when {
+                        searching -> searchPage = valid
+                        tab == Tab.Series -> seriesPage = valid
+                        else -> moviePage = valid
+                    }
+                }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${tab.name} (${listed.size})", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("${if (searching) "Search" else tab.name} (${listed.size})", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Spacer(Modifier.weight(1f))
-                    if (tab == Tab.Home || tab == Tab.Movies || tab == Tab.Series) {
+                    if (searching || tab == Tab.Home || tab == Tab.Movies || tab == Tab.Series) {
                         TvTextButton(onClick = {
                             catalogOrder = if (catalogOrder == CatalogOrder.Newest)
                                 CatalogOrder.Alphabetical else CatalogOrder.Newest
+                            moviePage = 1; seriesPage = 1; searchPage = 1
                         }) {
                             Text(if (catalogOrder == CatalogOrder.Newest) "Sort: Newest" else "Sort: A–Z")
                         }
@@ -1056,15 +1138,23 @@ private fun RobinApp() {
                             loading = true
                             movieLandMovieReader.close(); movieLandSeriesReader.close()
                             movieLandMovieStatus = ""; movieLandSeriesStatus = ""
+                            movieCatalogCanContinue = true; seriesCatalogCanContinue = true
+                            moviePage = 1; seriesPage = 1; searchPage = 1
                             movies = try { mergeMovieLandCatalog(readCombinedCatalog(false), movies.filter { isMovieLandPage(it.page) }) } catch (_: Exception) { movies }
                             series = try { mergeMovieLandCatalog(readCombinedCatalog(true), series.filter { isMovieLandPage(it.page) }) } catch (_: Exception) { series }
                             loading = false
                         }
                     }) { Text("Refresh") }
                 }
-                LazyVerticalGrid(columns = GridCells.Adaptive(minSize = 150.dp), modifier = Modifier.fillMaxSize(),
+                if (paged) CatalogPageSelector(currentPage, pageCount, listed.size, ::changePage)
+                val gridState = rememberLazyGridState()
+                LaunchedEffect(tab, searching, search, currentPage, catalogOrder) { if (pageItems.isNotEmpty()) gridState.scrollToItem(0) }
+                if (listed.isEmpty() && !loading && !catalogPagingBusy) {
+                    Text(if (searching) "No matching titles found." else "No titles available.", color = Color.LightGray, modifier = Modifier.padding(top = 20.dp))
+                }
+                LazyVerticalGrid(columns = GridCells.Adaptive(minSize = 150.dp), state = gridState, modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(listed, key = { it.page }) { item ->
+                    items(pageItems, key = { it.page }) { item ->
                         var cardFocused by remember { mutableStateOf(false) }
                         Column(Modifier
                             .onFocusChanged { cardFocused = it.hasFocus }
@@ -2451,7 +2541,12 @@ class MovieLandPlaybackActivity : ComponentActivity() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     completedPage = ""
                     if (closing || failed) return
-                    val watch = movieLandPagePath(url)?.startsWith("/watch/") == true
+                    val path = movieLandPagePath(url)
+                    val watch = path?.startsWith("/watch/") == true
+                    if (enteredWatch && path != null && !watch) {
+                        finishPlayback()
+                        return
+                    }
                     if (watch) watchLoadTime = android.os.SystemClock.elapsedRealtime()
                     pictureReady = false
                     showLoading(if (watch) "Loading video…" else "Opening selected video…")
@@ -2459,14 +2554,26 @@ class MovieLandPlaybackActivity : ComponentActivity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     completedPage = url.orEmpty()
                 }
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    val path = movieLandPagePath(url)
+                    // The embedded player's own Back control may change SPA history
+                    // without a new page load. Close this Activity rather than show an error.
+                    if (!closing && enteredWatch && path != null && !path.startsWith("/watch/")) finishPlayback()
+                }
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val target = request?.url ?: return true
                     if (!request.isForMainFrame) return false
                     val targetPath = movieLandPagePath(target.toString())
                     if (target.scheme != "https" || targetPath == null) return true
                     if (targetPath.startsWith("/watch/")) return false
-                    // No detail-page or website browsing once the watch page is reached.
-                    return enteredWatch || targetPath != movieLandPagePath(originalPage)
+                    // The video page's ordinary Back control returns to a first-party
+                    // detail/catalog page. Redirect that navigation to our native catalog.
+                    if (enteredWatch) {
+                        finishPlayback()
+                        return true
+                    }
+                    return targetPath != movieLandPagePath(originalPage)
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -2558,6 +2665,7 @@ class MovieLandPlaybackActivity : ComponentActivity() {
             val started = android.os.SystemClock.elapsedRealtime()
             var watchStarted: Long? = null
             var clicked = false
+            var leftWatchAt: Long? = null
             try {
                 while (!closing && !failed) {
                     val now = android.os.SystemClock.elapsedRealtime()
@@ -2565,6 +2673,7 @@ class MovieLandPlaybackActivity : ComponentActivity() {
                     val atWatch = path?.startsWith("/watch/") == true
                     if (atWatch) {
                         enteredWatch = true
+                        leftWatchAt = null
                         if (watchStarted == null || watchLoadTime > (watchStarted ?: 0L)) watchStarted = maxOf(now, watchLoadTime)
                         if (!pictureReady && fullHost == null) {
                             val raw = kotlinx.coroutines.withTimeoutOrNull(1600) { movieLandEvaluate(web, movieLandVideoReadyProbe) }
@@ -2591,9 +2700,19 @@ class MovieLandPlaybackActivity : ComponentActivity() {
                         continue
                     }
                     if (enteredWatch) {
-                        // A same-document route transition must not reveal a detail page.
-                        showFailure("Playback ended or the player closed. Please go back or try again.")
-                        break
+                        // Both the page Back button and SPA history exit playback.
+                        // Allow a brief unknown URL during a legitimate reload.
+                        if (path != null) {
+                            finishPlayback()
+                            break
+                        }
+                        if (leftWatchAt == null) leftWatchAt = now
+                        if (now - (leftWatchAt ?: now) > 2000L) {
+                            finishPlayback()
+                            break
+                        }
+                        delay(250)
+                        continue
                     }
                     if (now - started > 45000L) {
                         showFailure("The selected video could not be opened. Please try again.")
