@@ -69,6 +69,7 @@ import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -131,7 +132,7 @@ private tailrec fun findMainActivity(context: Context): MainActivity? = when (co
 }
 
 private data class TitleItem(val title: String, val page: String, val poster: String?, val series: Boolean, val publishedAt: Long? = null, val catalogRank: Int = Int.MAX_VALUE)
-private data class EpisodeItem(val name: String, val page: String, val season: Int, val number: Int)
+private data class EpisodeItem(val name: String, val page: String, val season: Int, val number: Int, val metadataOnly: Boolean = false)
 private enum class Tab { Home, Movies, Series, History, Favorites }
 private enum class CatalogOrder { Newest, Alphabetical }
 
@@ -362,52 +363,143 @@ private suspend fun readCombinedCatalog(series: Boolean): List<TitleItem> = with
         .let(::catalogNewest)
 }
 
-// MovieLand's public episode metadata is separate from the provider's player.
-// Read ordinary episode detail links only; never infer a stream or unlock URL.
-private fun movieLandEpisodeMetadata(doc: Document, seriesUrl: String): List<EpisodeItem> {
-    val found = linkedMapOf<Pair<Int, Int>, EpisodeItem>()
-    val seriesPath = URI(seriesUrl).path.orEmpty().trimEnd('/')
-    val seriesSlug = seriesPath.substringAfterLast('/')
-    fun digits(value: String): String = value.map { ch ->
-        when (ch) {
-            in '۰'..'۹' -> ('0'.code + (ch - '۰')).toChar()
-            in '٠'..'٩' -> ('0'.code + (ch - '٠')).toChar()
-            else -> ch
-        }
-    }.joinToString("")
-    for (a in doc.select("a[href]")) {
-        val url = a.absUrl("href")
-        val uri = try { URI(url) } catch (_: Exception) { continue }
-        if (uri.scheme != "https" || !isMovieLandPage(url) ||
-            url.trimEnd('/') == seriesUrl.trimEnd('/')) continue
-        val path = uri.path.orEmpty().trimEnd('/')
-        // Only actual published episode pages, not media files, player URLs or
-        // the bare episode index. Keep query parameters on the published link.
-        if (!Regex("""(?i)/(?:episodes?/[^/]+|episode[-_]\d+)(?:/|$)""").containsMatchIn(path) ||
-            Regex("""(?i)\.(?:m3u8|mpd|mp4|mkv|webm)$""").containsMatchIn(path) ||
-            Regex("""(?i)/(?:watch|play|stream|download)(?:/|$)""").containsMatchIn(path)) continue
-        val insideEpisodeList = a.closest(".episodes, .episode-list, .season-episodes, [data-season], [itemprop=episode]") != null
-        val sameSeriesPath = path.startsWith("$seriesPath/") ||
-            (seriesSlug.isNotBlank() && path.substringAfterLast('/').startsWith("$seriesSlug-"))
-        if (!insideEpisodeList && !sameSeriesPath) continue
-        val labels = digits("${a.attr("title")} ${a.attr("aria-label")} ${a.text()} $path")
-        val pair = Regex("""(?i)\bs(\d{1,3})[-_ ]*e(\d{1,4})""").find(labels)
-        val season = pair?.groupValues?.get(1)?.toIntOrNull()
-            ?: Regex("""(?i)(?:season|فصل)[ /_-]*(\d+)""").find(labels)?.groupValues?.get(1)?.toIntOrNull()
-            ?: 1
-        val number = pair?.groupValues?.get(2)?.toIntOrNull()
-            ?: Regex("""(?i)(?:episodes?|ep|قسمت)[ /_:#-]*(\d+)""").find(labels)?.groupValues?.get(1)?.toIntOrNull()
-            ?: Regex("""(?i)\be(\d+)""").find(labels)?.groupValues?.get(1)?.toIntOrNull()
-            ?: continue
-        if (season < 0 || number <= 0) continue
-        found.putIfAbsent(season to number, EpisodeItem("Episode $number", url, season, number))
+// The rendered MovieLand detail page contains season tabs and episode-number
+// labels, while the initial server HTML contains loading skeletons. Read only
+// those catalog labels; require the provider's normal UI for playback.
+private val movieLandMetadataProbe = """
+(function(){
+  const root=document.querySelector('[data-sentry-component="SeriesInfoEpisodes"]');
+  if(!root) return JSON.stringify({tabs:[],episodes:[],selected:0});
+  const normalize=s=>s.replace(/[۰-۹٠-٩]/g,c=>String(c.charCodeAt(0)-(c.charCodeAt(0)>=1776?1776:1632)));
+  const number=(text,pattern)=>{ const m=normalize(text||'').match(pattern);return m?Number(m[1]):0; };
+  const tabs=Array.from(root.querySelectorAll('[role="tablist"] [role="tab"][aria-controls]'))
+    .map(t=>({id:t.id, number:number(t.textContent,/(?:فصل|season)\s*(\d+)/i),
+      selected:t.getAttribute('aria-selected')==='true', panel:t.getAttribute('aria-controls')}))
+    .filter(t=>t.id&&t.number>0);
+  const selected=tabs.find(t=>t.selected);
+  const panel=selected?document.getElementById(selected.panel):null;
+  const found=new Set();
+  if(panel&&root.contains(panel)) for(const card of panel.querySelectorAll('[data-sentry-source-file="EpisodeCard.tsx"]')){
+    for(const label of card.querySelectorAll('p')){
+      const n=number(label.textContent,/^\s*(?:قسمت|episode)\s*(\d+)\s*$/i);
+      if(n>0)found.add(n);
     }
-    return found.values.sortedWith(compareBy(EpisodeItem::season, EpisodeItem::number))
-}
+  }
+  return JSON.stringify({tabs:tabs.map(t=>({id:t.id,number:t.number})),selected:selected?selected.number:0,episodes:Array.from(found)});
+})()
+""".trimIndent()
+
+private suspend fun movieLandEvaluate(view: WebView, script: String): String =
+    kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+        view.evaluateJavascript(script) { result ->
+            if (continuation.isActive) continuation.resume(result ?: "null")
+        }
+    }
+
+private suspend fun movieLandProbe(view: WebView): org.json.JSONObject? = try {
+    val raw = kotlinx.coroutines.withTimeoutOrNull(1500) { movieLandEvaluate(view, movieLandMetadataProbe) }
+    raw?.let { JSONTokener(it).nextValue() as? String }?.let { org.json.JSONObject(it) }
+} catch (cancelled: kotlinx.coroutines.CancellationException) {
+    throw cancelled
+} catch (_: Exception) { null }
+
+@SuppressLint("SetJavaScriptEnabled")
+private suspend fun readMovieLandRenderedEpisodes(context: Context, seriesUrl: String): List<EpisodeItem> =
+    withContext(Dispatchers.Main) {
+        val view = WebView(context)
+        try {
+            view.settings.javaScriptEnabled = true
+            view.settings.domStorageEnabled = true
+            view.settings.blockNetworkImage = true
+            view.settings.mediaPlaybackRequiresUserGesture = true
+            view.settings.allowFileAccess = false
+            view.settings.allowContentAccess = false
+            view.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val target = request?.url ?: return true
+                    // The metadata reader never opens a player or unrelated page.
+                    return request.isForMainFrame &&
+                        (!isMovieLandPage(target.toString()) ||
+                        !target.path.orEmpty().startsWith("/series/"))
+                }
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val target = request?.url ?: return null
+                    val host = target.host.orEmpty().lowercase()
+                    val path = target.path.orEmpty().lowercase()
+                    val accept = request.requestHeaders.entries.firstOrNull { it.key.equals("Accept", true) }?.value.orEmpty()
+                    val media = Regex("""\.(?:m3u8|mpd|mp4|m4v|mkv|webm|ts|aac|m4s|mp3|ogg|wav)(?:$|/)""").containsMatchIn(path) ||
+                        accept.contains("video/") || accept.contains("audio/") ||
+                        accept.contains("mpegurl", true) || path.startsWith("/watch/")
+                    // Restrict this background catalog reader to provider requests, and
+                    // never load video or audio assets.
+                    if (media || target.scheme != "https" || (host != "movieland.af" && !host.endsWith(".movieland.af"))) {
+                        return WebResourceResponse("text/plain", "UTF-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                    }
+                    return null
+                }
+            }
+            val width = context.resources.displayMetrics.widthPixels.coerceAtLeast(320)
+            val height = context.resources.displayMetrics.heightPixels.coerceAtLeast(480)
+            view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            view.layout(0, 0, width, height)
+            view.loadUrl(seriesUrl)
+            val found = linkedMapOf<Pair<Int, Int>, EpisodeItem>()
+            val deadline = android.os.SystemClock.elapsedRealtime() + 45000L
+            // Wait for the hydrated episode list, not the skeleton placeholders.
+            var first: org.json.JSONObject? = null
+            val firstDeadline = android.os.SystemClock.elapsedRealtime() + 18000L
+            while (android.os.SystemClock.elapsedRealtime() < firstDeadline) {
+                val p = movieLandProbe(view)
+                if (p != null && p.optInt("selected") > 0 && (p.optJSONArray("episodes")?.length() ?: 0) > 0) {
+                    first = p
+                    break
+                }
+                delay(500)
+            }
+            val initial = first ?: return@withContext emptyList<EpisodeItem>()
+            fun addLabels(p: org.json.JSONObject) {
+                val season = p.optInt("selected")
+                val episodes = p.optJSONArray("episodes") ?: return
+                for (i in 0 until episodes.length()) {
+                    val number = episodes.optInt(i)
+                    if (season > 0 && number > 0) found[season to number] =
+                        EpisodeItem("Episode $number", seriesUrl, season, number, metadataOnly = true)
+                }
+            }
+            addLabels(initial)
+            val tabs = initial.optJSONArray("tabs") ?: JSONArray()
+            for (i in 0 until tabs.length()) {
+                if (android.os.SystemClock.elapsedRealtime() >= deadline) break
+                val tab = tabs.optJSONObject(i) ?: continue
+                val season = tab.optInt("number")
+                val id = tab.optString("id")
+                if (season <= 0 || id.isBlank() || season == initial.optInt("selected")) continue
+                // Only change season tabs. Don't activate episode or watch links.
+                val quotedId = org.json.JSONObject.quote(id)
+                val click = """(function(){const root=document.querySelector('[data-sentry-component="SeriesInfoEpisodes"]');
+                    const tab=document.getElementById($quotedId);
+                    if(root&&tab&&root.contains(tab)&&tab.getAttribute('role')==='tab')tab.click();})()"""
+                kotlinx.coroutines.withTimeoutOrNull(1500) { movieLandEvaluate(view, click) }
+                val seasonDeadline = minOf(deadline, android.os.SystemClock.elapsedRealtime() + 7500L)
+                while (android.os.SystemClock.elapsedRealtime() < seasonDeadline) {
+                    val p = movieLandProbe(view)
+                    if (p != null && p.optInt("selected") == season && (p.optJSONArray("episodes")?.length() ?: 0) > 0) {
+                        addLabels(p)
+                        break
+                    }
+                    delay(400)
+                }
+            }
+            found.values.sortedWith(compareBy(EpisodeItem::season, EpisodeItem::number))
+        } finally {
+            view.stopLoading()
+            view.destroy()
+        }
+    }
 
 private suspend fun readEpisodes(seriesUrl: String): List<EpisodeItem> = withContext(Dispatchers.IO) {
     val doc = readPage(seriesUrl)
-    if (isMovieLandPage(seriesUrl)) return@withContext movieLandEpisodeMetadata(doc, seriesUrl)
     val found = linkedMapOf<String, EpisodeItem>()
     for (a in doc.select(if (isFarsiLandPage(seriesUrl)) "a[href*=/episodes/]" else "a[href*=/episode/]")) {
         val url = a.absUrl("href").substringBefore('?').trimEnd('/') + "/"
@@ -569,7 +661,8 @@ private fun RobinApp() {
             episodeList = emptyList()
             chosenEpisode = null
             try {
-                episodeList = readEpisodes(item.page)
+                episodeList = if (isMovieLandPage(item.page))
+                    readMovieLandRenderedEpisodes(context, item.page) else readEpisodes(item.page)
                 chosenSeason = episodeList.firstOrNull()?.season ?: 1
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -624,7 +717,7 @@ private fun RobinApp() {
                             } }
                         } else if (episodeList.isEmpty()) {
                             item { Text(if (episodeLoadError) "Could not load episodes. Check your connection and retry."
-                                else "No published episode links were found.", color = Color.LightGray) }
+                                else "No episode records were found.", color = Color.LightGray) }
                             item { TvButton(onClick = { episodeRetry++ }) { Text("Retry episodes") } }
                             item { TvButton(onClick = { playerUrl = item.page }, outlined = true) { Text("Open provider series page") } }
                         } else {
@@ -632,24 +725,31 @@ private fun RobinApp() {
                             item {
                                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     episodeList.map { it.season }.distinct().forEach { season ->
-                                        if (season == chosenSeason) TvButton(onClick = { chosenSeason = season }) { Text("Season $season") }
-                                        else TvButton(outlined = true, onClick = { chosenSeason = season }) { Text("Season $season") }
+                                        if (season == chosenSeason) TvButton(onClick = { chosenSeason = season; chosenEpisode = null }) { Text("Season $season") }
+                                        else TvButton(outlined = true, onClick = { chosenSeason = season; chosenEpisode = null }) { Text("Season $season") }
                                     }
                                 }
                             }
-                            items(episodeList.filter { it.season == chosenSeason }, key = { it.page }) { episode ->
+                            items(episodeList.filter { it.season == chosenSeason }, key = { "${it.season}:${it.number}:${it.page}" }) { episode ->
                                 var episodeFocused by remember { mutableStateOf(false) }
                                 Row(Modifier.fillMaxWidth().onFocusChanged { episodeFocused = it.hasFocus }
                                     .border(if (episodeFocused) 2.dp else 0.dp,
                                         if (episodeFocused) Color(0xFFFFD600) else Color.Transparent, RoundedCornerShape(8.dp))
-                                    .background(if (chosenEpisode?.page == episode.page) panel else background, RoundedCornerShape(8.dp))
+                                    .background(if (chosenEpisode == episode) panel else background, RoundedCornerShape(8.dp))
                                     .clickable { chosenEpisode = episode }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text("S${episode.season} · ${episode.name}", color = Color.White)
                                     Spacer(Modifier.weight(1f))
-                                    if (chosenEpisode?.page == episode.page) Text("✓", color = accent)
+                                    if (chosenEpisode == episode) Text("✓", color = accent)
                                 }
                             }
-                            item { TvButton(onClick = { chosenEpisode?.let { store.mark(it.page); watched = store.watched(); openPlayback(it.page) } }, enabled = chosenEpisode != null && !resolvingPlayer) { Text(if (resolvingPlayer) "Opening player…" else "▶ Play selected episode") } }
+                            item { TvButton(onClick = {
+                                chosenEpisode?.let {
+                                    if (it.metadataOnly) playerUrl = item.page
+                                    else { store.mark(it.page); watched = store.watched(); openPlayback(it.page) }
+                                }
+                            }, enabled = chosenEpisode != null && !resolvingPlayer) {
+                                Text(if (resolvingPlayer) "Opening player…" else if (chosenEpisode?.metadataOnly == true) "Open provider episode list" else "▶ Play selected episode")
+                            } }
                         }
                     } else {
                         item { TvButton(onClick = { store.mark(item.page); watched = store.watched(); openPlayback(item.page) }, enabled = !resolvingPlayer) { Text(if (resolvingPlayer) "Opening player…" else "▶ Play movie") } }
