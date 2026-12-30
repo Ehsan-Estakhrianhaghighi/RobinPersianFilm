@@ -1,0 +1,39 @@
+name: Publish RobinPersianFilm Version16 (Unified catalog and clean playback)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-version16.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and download Android build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh run view 52654913642 --json conclusion --jq .conclusion)" = success
+          test "$(gh run view 52654913642 --json headSha --jq .headSha)" = 94d1023105f3f20cd13604e33b6183ed220cee7d
+          gh run download 52654913642 --name RobinPersianFilm-APK --dir verified-build
+          test -s verified-build/app-debug.apk
+          unzip -tq verified-build/app-debug.apk
+          mv verified-build/app-debug.apk RobinPersianFilm-Test.apk
+      - name: Publish Version16 without replacing previous releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create Version16 RobinPersianFilm-Test.apk \
+            --target 94d1023105f3f20cd13604e33b6183ed220cee7d \
+            --title "RobinPersianFilm Version16 - Unified catalog and clean playback (1.64.0)" \
+            --notes "Android 1.64.0 test build. Keeps the native MovieLand WebView path, removes Chrome fallback, returns Back from playback and fullscreen to the unified catalog, and covers transitional detail pages with an in-app loading screen until video readiness. Movies and series are grouped without source labels; additional catalog results can load progressively. Required provider confirmations are not bypassed. Android build and synthetic readiness checks passed; actual device transition and playback require verification. Previous versions unchanged."
