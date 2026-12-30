@@ -338,6 +338,103 @@ private fun isMovieLandCatalogPage(url: String?, series: Boolean): Boolean = try
         (path == root || path?.matches(Regex("$root/page/[0-9]+")) == true)
 } catch (_: Exception) { false }
 
+// Restrict discovery to published catalog/genre archives; never enqueue a detail,
+// watch, sign-in or download URL. Queries other than numeric pagination and
+// published MovieLand genre filters are ignored.
+private fun catalogArchiveUrl(raw: String, series: Boolean): String? = try {
+    val u = URI(raw)
+    val host = u.host.orEmpty().lowercase().removePrefix("www.")
+    val path = u.path.orEmpty().trimEnd('/')
+    val query = u.rawQuery.orEmpty()
+    val allowed = u.scheme == "https" && u.userInfo == null && u.port == -1 && when (host) {
+        "movieland.af" -> isMovieLandCatalogPage(raw, series) &&
+            query.split('&').filter { it.isNotBlank() }.all {
+                it.matches(Regex("""(?:genres=[A-Za-z0-9_%+,-]+|page=[0-9]+)"""))
+            }
+        "farsiplex.com" -> (path.isBlank() ||
+            path.matches(Regex("""/(?:${if (series) "tvshow" else "movie"})(?:/page/[0-9]+)?""")) ||
+            path.matches(Regex("""/genres(?:/[^/]+(?:/page/[0-9]+)?)?"""))) &&
+            (query.isBlank() || query.matches(Regex("""(?:page|paged)=[0-9]+""")))
+        "farsiland.com" -> (path.isBlank() || path == "/home" ||
+            path.matches(Regex(if (series) """/(?:series-26|iranian-series|tvshows)(?:/page/[0-9]+)?""" else """/(?:iran-movie-2025|old-iranian-movies|movies)(?:/page/[0-9]+)?""")) ||
+            path.matches(Regex("""/genre(?:/[^/]+(?:/page/[0-9]+)?)?"""))) &&
+            (query.isBlank() || query.matches(Regex("""(?:page|paged)=[0-9]+""")))
+        else -> false
+    }
+    if (!allowed) null else URI("https", u.host, u.path.ifBlank { "/" }, u.query, null).toString()
+} catch (_: Exception) { null }
+
+private fun catalogArchiveKey(url: String): String = try {
+    val u = URI(url)
+    val host = u.host.orEmpty().lowercase().removePrefix("www.")
+    val path = if (host == "movieland.af") movieLandPagePath(url).orEmpty() else u.path.orEmpty().trimEnd('/')
+    val query = u.rawQuery.orEmpty().split('&').filter { it.isNotBlank() }.sorted().joinToString("&")
+    "$host$path?$query"
+} catch (_: Exception) { url }
+
+// Traverse the public WordPress listing archives across batches, including older
+// releases and genre archives. The MovieLand home page supplies genre routes to
+// the rendered reader; no media or episode detail requests are made here.
+private class PublishedArchiveReader(private val series: Boolean) {
+    private val pending = ArrayDeque<String>()
+    private val seen = mutableSetOf<String>()
+    private val queued = mutableSetOf<String>()
+    private val retries = mutableSetOf<String>()
+    init { reset() }
+    fun reset() {
+        pending.clear(); seen.clear(); queued.clear(); retries.clear()
+        enqueue("$site/${if (series) "tvshow" else "movie"}/")
+        enqueue("$farsilandSite/${if (series) "series-26" else "iran-movie-2025"}/")
+        enqueue("$farsilandSite/${if (series) "iranian-series" else "old-iranian-movies"}/")
+        enqueue("$site/")
+        enqueue("$farsilandSite/home")
+        // The public home page links all movie and series genres.
+        pending.addFirst("$movieLandSite/")
+    }
+    private fun enqueue(raw: String) {
+        val url = catalogArchiveUrl(raw, series) ?: return
+        val key = catalogArchiveKey(url)
+        if (key !in seen && queued.add(key)) pending.addLast(url)
+    }
+    suspend fun loadMore(update: (List<TitleItem>) -> Unit, movieLandRoute: (String) -> Unit): CatalogBatchResult {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 15000L
+        var pages = 0
+        while (pending.isNotEmpty() && pages < 4 && android.os.SystemClock.elapsedRealtime() < deadline) {
+            val url = pending.removeFirst()
+            val key = catalogArchiveKey(url)
+            if (!seen.add(key)) continue
+            pages++
+            val doc = try {
+                withContext(Dispatchers.IO) {
+                    Jsoup.connect(url)
+                        .userAgent("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
+                        .timeout(8500).followRedirects(true).get()
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+              catch (_: Exception) {
+                  // Retry a transient archive error once, without an endless loop.
+                  if (retries.add(key)) { seen.remove(key); pending.addLast(url) }
+                  continue
+              }
+            val links = doc.select("a[href]")
+            val items = when {
+                isMovieLandPage(url) -> extractMovieLandTitles(doc, series)
+                isFarsiLandPage(url) -> extractFarsiLandTitles(doc, series)
+                else -> extractTitles(doc, series)
+            }
+            if (items.isNotEmpty()) update(items)
+            for (link in links) {
+                val route = catalogArchiveUrl(link.absUrl("href"), series) ?: continue
+                if (isMovieLandPage(route)) movieLandRoute(route) else enqueue(route)
+            }
+        }
+        return CatalogBatchResult(
+            if (pending.isNotEmpty()) "Finding more titles…" else "Published archives scanned.",
+            pending.isNotEmpty()
+        )
+    }
+}
+
 private fun mergeMovieLandCatalog(previous: List<TitleItem>, incoming: List<TitleItem>): List<TitleItem> {
     val all = linkedMapOf<String, TitleItem>()
     previous.forEach { all[it.page] = it }
@@ -376,7 +473,15 @@ private fun movieLandCatalogProbe(series: Boolean): String {
     const old=items.get(page);
     if(!old||(!old.poster&&poster))items.set(page,{title,page,poster});
   }
-  return JSON.stringify({ready:document.readyState==='complete',items:Array.from(items.values())});
+  const routes=new Set();
+  for(const a of document.querySelectorAll('a[href]')){
+    try{
+      const u=new URL(a.getAttribute('href'),location.href),p=path(u);
+      if(isHost(u)&&(p==='/$section'||new RegExp('^/$section/page/[0-9]+$').test(p))&&
+         (u.searchParams.has('genres')||u.searchParams.has('page')||p!=='/$section'))routes.add(u.href);
+    }catch(_){}
+  }
+  return JSON.stringify({ready:document.readyState==='complete',items:Array.from(items.values()),routes:Array.from(routes)});
 })()
 """.trimIndent()
 }
@@ -420,6 +525,26 @@ private fun movieLandCatalogAdvance(series: Boolean): String {
 private class MovieLandCatalogReader(private val context: Context, private val series: Boolean) {
     private var view: WebView? = null
     private val collected = linkedMapOf<String, TitleItem>()
+    private val pendingRoutes = ArrayDeque<String>()
+    private val knownRoutes = mutableSetOf<String>()
+    private var finished = false
+    private var lastSignature = ""
+    private var lastProgress = 0L
+    fun enqueueRoute(raw: String) {
+        val url = catalogArchiveUrl(raw, series) ?: return
+        if (!isMovieLandPage(url)) return
+        if (knownRoutes.add(catalogArchiveKey(url))) {
+            pendingRoutes.addLast(url)
+            finished = false
+        }
+    }
+    private fun nextRoute(web: WebView): Boolean {
+        if (pendingRoutes.isEmpty()) { finished = true; return false }
+        web.loadUrl(pendingRoutes.removeFirst())
+        lastSignature = ""
+        lastProgress = android.os.SystemClock.elapsedRealtime()
+        return true
+    }
     @SuppressLint("SetJavaScriptEnabled")
     private fun getView(): WebView {
         view?.let { return it }
@@ -450,21 +575,27 @@ private class MovieLandCatalogReader(private val context: Context, private val s
             val h = context.resources.displayMetrics.heightPixels.coerceAtLeast(480)
             measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
             layout(0, 0, w, h)
-            loadUrl(movieLandSite + if (series) "/series" else "/movies")
+            val root = movieLandSite + if (series) "/series" else "/movies"
+            knownRoutes.add(catalogArchiveKey(root))
+            pendingRoutes.removeAll { catalogArchiveKey(it) == catalogArchiveKey(root) }
+            lastProgress = android.os.SystemClock.elapsedRealtime()
+            loadUrl(root)
             view = this
         }
     }
     suspend fun loadMore(update: (List<TitleItem>) -> Unit): CatalogBatchResult = withContext(Dispatchers.Main) {
         val web = getView()
+        if (finished && !nextRoute(web)) return@withContext CatalogBatchResult("Catalog scan complete.", false)
         val initialCount = collected.size
         val deadline = android.os.SystemClock.elapsedRealtime() + 24000L
         var idle = 0
         var end = false
         var blocked = false
-        var pageSignature = ""
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
             val raw = kotlinx.coroutines.withTimeoutOrNull(1800) { movieLandEvaluate(web, movieLandCatalogProbe(series)) }
             val result = try { raw?.let { JSONTokener(it).nextValue() as? String }?.let { org.json.JSONObject(it) } } catch (_: Exception) { null }
+            val routes = result?.optJSONArray("routes")
+            for (i in 0 until (routes?.length() ?: 0)) enqueueRoute(routes?.optString(i).orEmpty())
             val items = result?.optJSONArray("items")
             val before = collected.size
             for (i in 0 until (items?.length() ?: 0)) {
@@ -479,20 +610,36 @@ private class MovieLandCatalogReader(private val context: Context, private val s
                     collected[page] = TitleItem(title, page, poster, series, catalogRank = collected.size)
             }
             val signature = web.url.orEmpty() + ":" + (items?.length() ?: 0) + ":" + collected.size
-            if (before != collected.size || pageSignature != signature) {
-                update(collected.values.toList())
+            if (before != collected.size || lastSignature != signature) {
+                if (before != collected.size) update(collected.values.toList())
                 idle = 0
-                pageSignature = signature
+                lastSignature = signature
+                lastProgress = android.os.SystemClock.elapsedRealtime()
             }
             if (result?.optBoolean("ready") != true || !isMovieLandCatalogPage(web.url, series)) {
-                delay(650); continue
+                if (android.os.SystemClock.elapsedRealtime() - lastProgress > 12000L) {
+                    if (!nextRoute(web)) { end = true; break }
+                    idle = 0
+                    delay(1000)
+                } else delay(650)
+                continue
             }
             val advance = kotlinx.coroutines.withTimeoutOrNull(1800) { movieLandEvaluate(web, movieLandCatalogAdvance(series)) }
                 ?.let { JSONTokener(it).nextValue() as? String }
             when (advance) {
-                "manual" -> { blocked = true; break }
-                "end" -> { idle++; if (idle >= 4) { end = true; break } }
+                "manual" -> {
+                    blocked = true
+                    if (!nextRoute(web)) { end = true; break }
+                    idle = 0; delay(1000); continue
+                }
+                "end" -> idle++
                 else -> idle = 0
+            }
+            if (idle >= 4 || android.os.SystemClock.elapsedRealtime() - lastProgress > 14000L) {
+                if (!nextRoute(web)) { end = true; break }
+                idle = 0
+                delay(1000)
+                continue
             }
             // Incremental batches leave the WebView at the last discovered scroll/page position.
             delay(if (advance == "advance") 1200 else 700)
@@ -505,14 +652,16 @@ private class MovieLandCatalogReader(private val context: Context, private val s
             collected.isEmpty() -> "No additional titles could be loaded. Try again."
             else -> if (added > 0) "More titles loaded. Select Load more to continue." else "No additional titles yet. Select Load more to try again."
         }
-        // Continue automatic discovery only while this batch made progress.
-        // A stalled or blocked listing does not cause unlimited repeated requests.
-        CatalogBatchResult(status, !blocked && !end && added > 0)
+        // A category may contain only titles already found elsewhere. Keep going
+        // through the actual published routes even when one batch adds no titles.
+        CatalogBatchResult(status, !end || pendingRoutes.isNotEmpty())
     }
     fun close() {
         view?.let { it.stopLoading(); it.destroy() }
         view = null
         collected.clear()
+        pendingRoutes.clear(); knownRoutes.clear()
+        finished = false; lastSignature = ""; lastProgress = 0L
     }
 }
 
@@ -850,6 +999,12 @@ private fun RobinApp() {
     var movieLandSeriesStatus by remember { mutableStateOf("") }
     val movieLandMovieReader = remember(context) { MovieLandCatalogReader(context, false) }
     val movieLandSeriesReader = remember(context) { MovieLandCatalogReader(context, true) }
+    val movieArchiveReader = remember { PublishedArchiveReader(false) }
+    val seriesArchiveReader = remember { PublishedArchiveReader(true) }
+    var movieArchiveMore by remember { mutableStateOf(true) }
+    var seriesArchiveMore by remember { mutableStateOf(true) }
+    var movieRenderedMore by remember { mutableStateOf(true) }
+    var seriesRenderedMore by remember { mutableStateOf(true) }
     DisposableEffect(movieLandMovieReader, movieLandSeriesReader) {
         onDispose { movieLandMovieReader.close(); movieLandSeriesReader.close() }
     }
@@ -890,12 +1045,29 @@ private fun RobinApp() {
         scope.launch {
             val reader = if (forSeries) movieLandSeriesReader else movieLandMovieReader
             try {
-                val status = reader.loadMore { incoming ->
+                val archive = if (forSeries) seriesArchiveReader else movieArchiveReader
+                val merge: (List<TitleItem>) -> Unit = { incoming ->
                     if (forSeries) series = mergeMovieLandCatalog(series, incoming)
                     else movies = mergeMovieLandCatalog(movies, incoming)
                 }
-                if (forSeries) { movieLandSeriesStatus = status.status; seriesCatalogCanContinue = status.canContinue }
-                else { movieLandMovieStatus = status.status; movieCatalogCanContinue = status.canContinue }
+                var renderedMore = if (forSeries) seriesRenderedMore else movieRenderedMore
+                var archiveMore = if (forSeries) seriesArchiveMore else movieArchiveMore
+                if (archiveMore) {
+                    archiveMore = archive.loadMore(merge) { url ->
+                        reader.enqueueRoute(url)
+                        renderedMore = true
+                    }.canContinue
+                }
+                if (renderedMore) renderedMore = reader.loadMore(merge).canContinue
+                val more = archiveMore || renderedMore
+                val status = if (more) "Scanning more categories…" else "Category scan finished. Refresh to retry or check for updates."
+                if (forSeries) {
+                    seriesArchiveMore = archiveMore; seriesRenderedMore = renderedMore
+                    movieLandSeriesStatus = status; seriesCatalogCanContinue = more
+                } else {
+                    movieArchiveMore = archiveMore; movieRenderedMore = renderedMore
+                    movieLandMovieStatus = status; movieCatalogCanContinue = more
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -919,15 +1091,14 @@ private fun RobinApp() {
         if (!loading && !catalogPagingBusy && selected == null && playerUrl == null) {
             // Enrich the unified tabs progressively without a visible source filter.
             when {
-                searching && (movieCatalogCanContinue || seriesCatalogCanContinue) -> {
+                (searching || tab == Tab.Home || tab == Tab.Movies || tab == Tab.Series) &&
+                    (movieCatalogCanContinue || seriesCatalogCanContinue) -> {
+                    // Alternate movie and series batches so neither is starved.
                     val forSeries = if (searchNextSeries) seriesCatalogCanContinue else !movieCatalogCanContinue
                     searchNextSeries = !forSeries
+                    delay(350)
                     loadMoreMovieLand(forSeries)
                 }
-                tab == Tab.Movies && movieLandMovieStatus.isBlank() -> loadMoreMovieLand(false)
-                tab == Tab.Series && movieLandSeriesStatus.isBlank() -> loadMoreMovieLand(true)
-                tab == Tab.Home && movieLandMovieStatus.isBlank() -> loadMoreMovieLand(false)
-                tab == Tab.Home && movieLandSeriesStatus.isBlank() -> loadMoreMovieLand(true)
             }
         }
     }
@@ -1061,10 +1232,10 @@ private fun RobinApp() {
                 if (message.isNotBlank()) Text(message, color = Color.Yellow)
                 if (searching) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        if (catalogPagingBusy || loading) {
+                        if (catalogPagingBusy || loading || movieCatalogCanContinue || seriesCatalogCanContinue) {
                             LinearProgressIndicator(Modifier.weight(1f))
                             Spacer(Modifier.width(8.dp))
-                            Text("Searching more titles…", fontSize = 12.sp, color = Color.LightGray)
+                            Text("Searching all categories…", fontSize = 12.sp, color = Color.LightGray)
                         } else {
                             Text("All loaded movies and series", color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.weight(1f))
                             TvTextButton(onClick = {
@@ -1078,11 +1249,13 @@ private fun RobinApp() {
                     val forSeries = tab == Tab.Series
                     val catalogStatus = if (forSeries) movieLandSeriesStatus else movieLandMovieStatus
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        if (catalogPagingBusy) LinearProgressIndicator(Modifier.weight(1f))
-                        else Text(catalogStatus, color = Color.LightGray, fontSize = 12.sp, maxLines = 2, modifier = Modifier.weight(1f))
-                        TvTextButton(onClick = { loadMoreMovieLand(forSeries) }) {
-                            Text(if (catalogPagingBusy) "Loading…" else "Load more")
+                        if (catalogPagingBusy || (if (forSeries) seriesCatalogCanContinue else movieCatalogCanContinue)) {
+                            LinearProgressIndicator(Modifier.weight(1f))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Scanning more categories…", fontSize = 12.sp, color = Color.LightGray)
                         }
+                        else Text(catalogStatus, color = Color.LightGray, fontSize = 12.sp, maxLines = 2, modifier = Modifier.weight(1f))
+
                     }
                 }
                 val baseMovies = remember(movies) { movies.distinctBy(::titleIdentity) }
@@ -1137,6 +1310,9 @@ private fun RobinApp() {
                             if (catalogPagingBusy || loading) return@launch
                             loading = true
                             movieLandMovieReader.close(); movieLandSeriesReader.close()
+                            movieArchiveReader.reset(); seriesArchiveReader.reset()
+                            movieArchiveMore = true; seriesArchiveMore = true
+                            movieRenderedMore = true; seriesRenderedMore = true
                             movieLandMovieStatus = ""; movieLandSeriesStatus = ""
                             movieCatalogCanContinue = true; seriesCatalogCanContinue = true
                             moviePage = 1; seriesPage = 1; searchPage = 1
