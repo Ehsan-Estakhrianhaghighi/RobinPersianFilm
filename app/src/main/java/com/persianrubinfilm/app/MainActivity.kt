@@ -133,6 +133,7 @@ private tailrec fun findMainActivity(context: Context): MainActivity? = when (co
 
 private data class TitleItem(val title: String, val page: String, val poster: String?, val series: Boolean, val publishedAt: Long? = null, val catalogRank: Int = Int.MAX_VALUE)
 private data class EpisodeItem(val name: String, val page: String, val season: Int, val number: Int, val metadataOnly: Boolean = false)
+private data class MovieLandPlayRequest(val season: Int? = null, val episode: Int? = null)
 private enum class Tab { Home, Movies, Series, History, Favorites }
 private enum class CatalogOrder { Newest, Alphabetical }
 
@@ -632,8 +633,10 @@ private fun RobinApp() {
     var message by remember { mutableStateOf("") }
     var playerUrl by remember { mutableStateOf<String?>(null) }
     var resolvingPlayer by remember { mutableStateOf(false) }
-    fun openPlayback(page: String) {
+    var movieLandPlayRequest by remember { mutableStateOf<MovieLandPlayRequest?>(null) }
+    fun openPlayback(page: String, request: MovieLandPlayRequest? = if (isMovieLandPage(page)) MovieLandPlayRequest() else null) {
         scope.launch {
+            movieLandPlayRequest = request
             resolvingPlayer = true
             val destination = if (isFarsiLandPage(page) || isMovieLandPage(page)) page else resolvePublishedPlaybackPage(page)
             resolvingPlayer = false
@@ -642,9 +645,10 @@ private fun RobinApp() {
     }
     var favorites by remember { mutableStateOf(store.favorites()) }
     var watched by remember { mutableStateOf(store.watched()) }
-    fun closeDetails() { playerUrl = null; selected = null; chosenEpisode = null; episodeList = emptyList(); loadingEpisodes = false; episodeLoadError = false }
+    fun closePlayer() { playerUrl = null; movieLandPlayRequest = null }
+    fun closeDetails() { closePlayer(); selected = null; chosenEpisode = null; episodeList = emptyList(); loadingEpisodes = false; episodeLoadError = false }
     BackHandler(playerUrl != null || selected != null) {
-        if (playerUrl != null) playerUrl = null else closeDetails()
+        if (playerUrl != null) closePlayer() else closeDetails()
     }
     LaunchedEffect(Unit) {
         loading = true
@@ -691,7 +695,7 @@ private fun RobinApp() {
         }
         when {
             playerUrl != null -> {
-                FarsiWebPlayer(url = playerUrl!!, onExit = { playerUrl = null }, modifier = Modifier.fillMaxWidth().weight(1f))
+                FarsiWebPlayer(url = playerUrl!!, onExit = { closePlayer() }, modifier = Modifier.fillMaxWidth().weight(1f), movieLandPlayRequest = movieLandPlayRequest)
             }
             selected != null -> {
                 val item = selected!!
@@ -719,7 +723,7 @@ private fun RobinApp() {
                             item { Text(if (episodeLoadError) "Could not load episodes. Check your connection and retry."
                                 else "No episode records were found.", color = Color.LightGray) }
                             item { TvButton(onClick = { episodeRetry++ }) { Text("Retry episodes") } }
-                            item { TvButton(onClick = { playerUrl = item.page }, outlined = true) { Text("Open provider series page") } }
+                            item { TvButton(onClick = { movieLandPlayRequest = null; playerUrl = item.page }, outlined = true) { Text("Open provider series page") } }
                         } else {
                             item { Text("Choose season", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
                             item {
@@ -744,11 +748,11 @@ private fun RobinApp() {
                             }
                             item { TvButton(onClick = {
                                 chosenEpisode?.let {
-                                    if (it.metadataOnly) playerUrl = item.page
+                                    if (it.metadataOnly) openPlayback(item.page, MovieLandPlayRequest(it.season, it.number))
                                     else { store.mark(it.page); watched = store.watched(); openPlayback(it.page) }
                                 }
                             }, enabled = chosenEpisode != null && !resolvingPlayer) {
-                                Text(if (resolvingPlayer) "Opening player…" else if (chosenEpisode?.metadataOnly == true) "Open provider episode list" else "▶ Play selected episode")
+                                Text(if (resolvingPlayer) "Opening player…" else "▶ Play selected episode")
                             } }
                         }
                     } else {
@@ -1985,9 +1989,79 @@ private fun isFinalPlayerPage(url: String?): Boolean = try {
     path == "/play-hq-player" || (isFarsiLandPage(url) && (path.startsWith("/episodes/") || path.startsWith("/movies/"))) || isFilmSerialPage(url) || isFarsiLandPlaybackPage(url)
 } catch (_: Exception) { false }
 
+// Forward one explicit in-app Play request to the provider's ordinary UI.
+// This invokes an existing page control, not a playback URL, access endpoint,
+// media manifest or player API. Never dismiss a provider confirmation.
+private fun movieLandUiPlayScript(request: MovieLandPlayRequest): String {
+    val season = request.season ?: 0
+    val episode = request.episode ?: 0
+    return """
+(function(){
+  if(location.protocol!=='https:'||!['movieland.af','www.movieland.af'].includes(location.hostname))return 'wrong-page';
+  if(location.pathname.startsWith('/watch/'))return 'player';
+  const visible=e=>!!e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).display!=='none';
+  const enabled=e=>visible(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true';
+  const dialogs=Array.from(document.querySelectorAll('[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"]'));
+  if(dialogs.some(visible))return 'manual';
+  const norm=s=>(s||'').replace(/[۰-۹٠-٩]/g,c=>String(c.charCodeAt(0)-(c.charCodeAt(0)>=1776?1776:1632))).trim();
+  const num=(s,p)=>{const m=norm(s).match(p);return m?Number(m[1]):0;};
+  const firstPartyWatch=(e,type)=>{
+    if(e.tagName!=='A')return false;
+    try {const u=new URL(e.getAttribute('href')||'',location.href);
+      return u.protocol==='https:'&&['movieland.af','www.movieland.af'].includes(u.hostname)&&u.pathname.startsWith('/watch/'+type+'/');
+    } catch(_) {return false;}
+  };
+  if($episode>0){
+    if(!location.pathname.startsWith('/series/'))return 'wrong-page';
+    const root=document.querySelector('[data-sentry-component="SeriesInfoEpisodes"]');
+    if(!root)return 'waiting';
+    const tabs=Array.from(root.querySelectorAll('[role="tablist"] [role="tab"][aria-controls]'));
+    const tab=tabs.find(t=>num(t.textContent,/(?:فصل|season)\s*(\d+)/i)===$season);
+    if(!tab)return 'waiting';
+    if(tab.getAttribute('aria-selected')!=='true'){
+      if(!enabled(tab))return 'waiting';
+      if(window.__robinRequestedSeason!==tab.id){
+        window.__robinRequestedSeason=tab.id;tab.click();
+      }
+      return 'waiting';
+    }
+    const panel=document.getElementById(tab.getAttribute('aria-controls'));
+    if(!panel||!root.contains(panel))return 'waiting';
+    const cards=Array.from(panel.querySelectorAll('[data-sentry-source-file="EpisodeCard.tsx"]'));
+    const card=cards.find(c=>Array.from(c.querySelectorAll('p')).some(p=>
+      num(p.textContent,/^\s*(?:قسمت|episode)\s*(\d+)\s*$/i)===$episode));
+    if(!card)return 'waiting';
+    // Activate the visible, provider-owned guarded episode link. Its own
+    // click handler remains responsible for permission checks and navigation.
+    const link=Array.from(card.querySelectorAll('a[data-sentry-component="GuardedWatchLink"]'))
+      .find(a=>enabled(a)&&firstPartyWatch(a,'ep'));
+    if(!link)return 'manual';
+    if(window.__robinWatchClicked)return 'clicked';
+    window.__robinWatchClicked=true;
+    link.click();
+    return 'clicked';
+  }
+  if(!location.pathname.startsWith('/movies/'))return 'wrong-page';
+  // Select an ordinary Watch button/link, never Download, Trailer, unlock,
+  // unrelated recommendation cards or arbitrary embedded video elements.
+  const actions=Array.from(document.querySelectorAll('a[href],button,[role="button"]'));
+  const label=e=>norm(e.innerText||e.textContent||e.getAttribute('aria-label')||e.getAttribute('title'));
+  const watchActions=actions.filter(e=>enabled(e)&&
+    /^(?:تماشا|تماشا آنلاین|تماشای آنلاین|پخش|watch|watch now|play|play movie)$/i.test(label(e)));
+  const action=watchActions.find(e=>firstPartyWatch(e,'mo')) ||
+    watchActions.find(e=>e.tagName==='BUTTON'&&e.closest('main')&&!e.closest('[role="dialog"]'));
+  if(!action)return 'waiting';
+  if(window.__robinWatchClicked)return 'clicked';
+  window.__robinWatchClicked=true;
+  action.click();
+  return 'clicked';
+})()
+""".trimIndent()
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier = Modifier) {
+private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier = Modifier, movieLandPlayRequest: MovieLandPlayRequest? = null) {
     val context = LocalContext.current
     var customView by remember { mutableStateOf<View?>(null) }
     var customCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
@@ -2100,6 +2174,7 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
     // Cover every intermediate WebView page with an app-owned loading surface.
     // Revealing it on a timer was the cause of the unwanted preview flash.
     var showWebContent by remember(url) { mutableStateOf(false) }
+    var movieLandOpening by remember(url, movieLandPlayRequest) { mutableStateOf(movieLandPlayRequest != null && isMovieLandPage(url)) }
     var manualContinuation by remember(url) { mutableStateOf(false) }
     var lastCompletedPage by remember(url) { mutableStateOf("") }
     // Discover the exact HTTPS media request that the legitimately loaded provider
@@ -2256,9 +2331,11 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                     val isFinal = isFinalPlayerPage(loadedUrl)
                     if (view == null) return
                     if (isMovieLandPage(loadedUrl)) {
-                        showWebContent = true
+                        val watchPage = try { URI(loadedUrl.orEmpty()).path.orEmpty().startsWith("/watch/") } catch (_: Exception) { false }
+                        if (watchPage) movieLandOpening = false
+                        showWebContent = watchPage || !movieLandOpening
                         manualContinuation = false
-                        playerMessage = "Use MovieLand’s play and episode controls"
+                        playerMessage = if (watchPage) "MovieLand player" else if (movieLandOpening) "Opening Watch…" else "Use MovieLand’s play and episode controls"
                         return
                     }
                     view.evaluateJavascript(dismissClosableDisplayAdScript, null)
@@ -2318,6 +2395,45 @@ private fun FarsiWebPlayer(url: String, onExit: () -> Unit, modifier: Modifier =
                 }
             }
             loadUrl(url)
+        }
+    }
+    // An explicit app Play tap triggers the matching real provider button once.
+    // The site retains its normal prompts, cookies, and player. If unavailable,
+    // reveal the original page promptly so the user can continue manually.
+    LaunchedEffect(web, movieLandPlayRequest) {
+        val request = movieLandPlayRequest
+        if (request != null && isMovieLandPage(url)) {
+            val originalPath = URI(url).path.orEmpty().trimEnd('/')
+            val script = movieLandUiPlayScript(request)
+            val deadline = android.os.SystemClock.elapsedRealtime() + 18000L
+            try {
+                while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                    val current = web.url.orEmpty()
+                    if (isMovieLandPage(current)) {
+                        val path = URI(current).path.orEmpty().trimEnd('/')
+                        if (path.startsWith("/watch/")) break
+                        if (path != originalPath) break
+                        val raw = kotlinx.coroutines.withTimeoutOrNull(1500) { movieLandEvaluate(web, script) }
+                        val status = raw?.let { JSONTokener(it).nextValue() as? String }
+                        if (status == "manual" || status == "player" || status == "wrong-page") break
+                        if (status == "clicked") {
+                            // Allow normal client routing briefly; never repeat
+                            // the click or cover a permission prompt indefinitely.
+                            delay(900)
+                            break
+                        }
+                    }
+                    delay(400)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Fall back to the visible provider controls.
+            } finally {
+                movieLandOpening = false
+                showWebContent = true
+                playerMessage = "MovieLand player; complete any provider prompts if shown"
+            }
         }
     }
     // Check newly inserted offerwalls after page load, and keep moving through
